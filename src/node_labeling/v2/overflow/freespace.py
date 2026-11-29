@@ -44,8 +44,9 @@ def place_overflow(
     1. positions: drawing points on a `FREE_STEP_MM` grid within
        `cfg.overflow_radius_mm` of the node (doubled once if nothing fits),
        inside or outside the diagram, with the rules of the labels at their
-       nodes: letters `EDGE_CLEARANCE_MM` from edges, `LABEL_DISTANCE` paddings
-       to other labels, the own node marker + `NODE_GAP_MM` from the letters;
+       nodes: the solid label (gaps between letters closed) `EDGE_CLEARANCE_MM`
+       from edges, `LABEL_DISTANCE` paddings to other labels, the own node
+       marker + `NODE_GAP_MM` from the letters;
        other nodes at least `FOREIGN_NODE_MM` from the letters (Q9.6), so the
        label is not read as theirs
     2. quality, from the position alone (Q9.0): the half plane first (attribute

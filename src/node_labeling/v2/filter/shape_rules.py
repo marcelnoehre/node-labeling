@@ -95,7 +95,8 @@ class LabelRules:
     - outer node (node within `OUTER_NODE_DIST` of the alpha shape boundary):
       the ink stays outside the alpha shape
     - nodes: no other node inside the exp shape
-    - edges: no edge closer to the ink than the edge clearance
+    - edges: no edge closer to the solid label (gaps between letters, words and
+      rows closed) than the edge clearance, so no edge passes between letters
     - neighbors: the edges to the lattice neighbors stay out of the pad (soft:
       dropped by the caller if it would remove every position)
 
@@ -112,7 +113,7 @@ class LabelRules:
     slider : Slider
         slider of the label
     edge_clearance : float
-        minimal distance between ink and edges (normalized units)
+        minimal distance between the solid label and edges (normalized units)
     '''
     def __init__(self, obstacles: Obstacles, node_id: Hashable, shape: LabelShape, label_type: LabelType,
                  slider: Slider, edge_clearance: float):
@@ -248,7 +249,8 @@ class LabelRules:
 @lru_cache(maxsize=None)
 def clearance_shape(shape: LabelShape, clearance: float) -> BaseGeometry:
     '''
-    Ink grown by the edge clearance (cached per shape).
+    Solid label grown by the edge clearance (`LabelShape.solid`, cached per shape),
+    so edges pass neither close to the letters nor between them.
 
     Parameters
     ----------
@@ -260,7 +262,6 @@ def clearance_shape(shape: LabelShape, clearance: float) -> BaseGeometry:
     Returns
     -------
     grown : BaseGeometry
-        simplified grown ink
+        simplified solid label
     '''
-    grown = shape.ink.buffer(clearance)
-    return grown.simplify(SHAPE_TOLERANCE_MM / MM_PER_UNIT)
+    return shape.solid(clearance).simplify(SHAPE_TOLERANCE_MM / MM_PER_UNIT)

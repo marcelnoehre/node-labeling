@@ -139,22 +139,37 @@ class LabelShape:
         dot_mm = math.sqrt(BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0
         return _grow(self.ink, min((dot_mm + DOT_GAP_MM) / MM_PER_UNIT, self.padding))
 
+    def solid(self, clearance: float) -> BaseGeometry:
+        '''
+        The label as a solid block for lines passing by: the letters with the gaps
+        between letters, words and rows closed, grown by the clearance. Made by
+        shrinking the pad (whose gaps are closed) back by padding − clearance, so
+        no line passes between the letters of one label.
+
+        Parameters
+        ----------
+        clearance : float
+            distance to the letters (normalized units, at most the padding)
+
+        Returns
+        -------
+        solid : BaseGeometry
+            solid label block, relative to the drawing point
+        '''
+        solid = self.pad.buffer(-(self.padding - clearance))
+        return solid if not solid.is_empty else self.ink.buffer(clearance)
+
     @cached_property
     def body(self) -> BaseGeometry:
         '''
-        The label as a solid block for lines passing by (binders): the letters with
-        the gaps between letters, words and rows closed, grown by the edge
-        clearance (`EDGE_CLEARANCE_MM`, scaled like the padding). Made by shrinking
-        the pad (whose gaps are closed) back by padding − clearance.
+        `solid` at the edge clearance (`EDGE_CLEARANCE_MM`, scaled like the padding).
 
         Returns
         -------
         body : BaseGeometry
             solid label block, relative to the drawing point
         '''
-        clearance = self.padding * EDGE_CLEARANCE_MM / PADDING_MM
-        body = self.pad.buffer(-(self.padding - clearance))
-        return body if not body.is_empty else self.ink.buffer(clearance)
+        return self.solid(self.padding * EDGE_CLEARANCE_MM / PADDING_MM)
 
     @cached_property
     def pad_hull(self) -> Polygon:

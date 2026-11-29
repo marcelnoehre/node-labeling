@@ -25,6 +25,7 @@ from node_labeling.v2.utils.intervals import IntervalSet
 from node_labeling.v2.utils.shapes import translate_many
 
 CLEARANCE_CAP: float = 2.0
+TIE_CLEARANCE: float = 1.0
 
 @dataclass(eq=False)
 class SlidingLabel:
@@ -138,13 +139,14 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
     continuous version of the v1 rules L1–L3):
 
     1. a label with a position that no other unplaced label can reach is placed
-       there (largest clearance, then the middle of the free stretch). Labels
-       with preferred positions left (neighbor rule) only take free preferred ones.
+       there (largest clearance up to `TIE_CLEARANCE` paddings, then the middle
+       of the free stretch). Labels with preferred positions left (neighbor
+       rule) only take free preferred ones.
     2. otherwise the most constrained label (fewest feasible positions) is placed
        where it removes the fewest positions from the others: first by the
        number of labels it would leave without any position, then preferred
-       before not preferred, then by the removed length (ties: clearance, then
-       middle). So the neighbor rule never costs a label its place.
+       before not preferred, then by the removed length (ties as in step 1).
+       So the neighbor rule never costs a label its place.
     3. positions of other labels whose spacer meets the placed spacer are removed;
        labels without positions become overflow labels
     4. overflow retry (T6.5): a label without position is placed after all if
@@ -152,8 +154,8 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
        (each blocker moves once): fewest moves, then preferred, then the least
        sliding. Repeated until nothing changes.
     5. refinement (T6.5): every placed label slides within its free positions to
-       the best one by the tie order of step 1 (preferred, clearance, middle),
-       a few rounds.
+       the best one by the tie order of step 1 (preferred, capped clearance,
+       middle), a few rounds.
 
     The feasible sets are sampled every `PLACEMENT_STEP_MM` (interval ends
     included); spacer overlaps are tested exactly between these samples.
@@ -232,7 +234,8 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
         return _clearance(labels[k], pos[k][gs - start[k]], obstacles, others)
 
     def keys(k: int, gs: np.ndarray) -> np.ndarray:
-        return np.column_stack([preferred[gs], clearance(k, gs), _middle(ts[k], run_id[k], gs - start[k])])
+        room = np.minimum(clearance(k, gs), TIE_CLEARANCE * labels[k].shape.padding)
+        return np.column_stack([preferred[gs], room, _middle(ts[k], run_id[k], gs - start[k])])
 
     def best(k: int, gs: np.ndarray) -> int:
         key = keys(k, gs)
@@ -413,7 +416,7 @@ def _retry_overflow(
 def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, local_min, rounds: int = 3):
     '''
     Let every placed label slide to its best free position (tie order of the
-    placement: preferred, clearance, middle of the free stretch), a few rounds
+    placement: preferred, capped clearance, middle of the free stretch), a few rounds
     or until nothing moves. A move is kept only if it is a strict improvement for
     the label and the smallest clearance among the label and its neighbors does
     not drop (moving away from an edge must not crowd a neighbor). Updates
@@ -428,7 +431,7 @@ def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, loc
     samples_of : Callable[[int], np.ndarray]
         sample indices of a label
     keys : Callable[[int, np.ndarray], np.ndarray]
-        (preferred, clearance, middle) per given sample of a label
+        (preferred, capped clearance, middle) per given sample of a label
     local_min : Callable[[int], float]
         smallest clearance among a label and its neighbors at the current positions
     rounds : int
