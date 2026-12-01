@@ -19,6 +19,8 @@ from node_labeling.v2.models.candidate import Candidate
 TYPE_COLORS = {LabelType.GENERAL: 'tab:green', LabelType.EXTENT: 'tab:blue', LabelType.INTENT: 'tab:purple'}
 OVERFLOW_COLOR = 'tab:orange'
 UNPLACED_COLOR = 'tab:red'
+BINDER_STYLE = dict(color='#94a3b8', linewidth=0.6, linestyle='solid', alpha=1.0, capstyle='round')
+ANCHOR_STYLE = dict(shape='dot', color='#64748b', edgewidth=0.0, alpha=1.0)
 
 def _color(candidate: Candidate) -> str:
     '''
@@ -136,18 +138,8 @@ def _draw_label(G: nx.Graph, ax: Axes, candidate: Candidate, dev: bool = False):
     if dev:
         _draw_shapes(ax, candidate, color)
 
-    binder = candidate.binder
-    if binder is not None:
-        ax.scatter(*binder.end, color='grey', s=V2_BINDER_DOT_SIZE, linewidths=0, zorder=6, alpha=0.8, clip_on=False)
-        style = dict(color='grey', linestyle='--', linewidth=0.5, alpha=0.4, zorder=4)
-        if dev and not binder.straight:
-            style.update(color='tab:red', alpha=0.9)
-        if binder.straight:
-            nx_, ny = G.nodes[candidate.node_id]['pos']
-            ax.plot([binder.end[0], nx_], [binder.end[1], ny], clip_on=False, **style)
-        else:
-            ax.add_patch(mpatches.PathPatch(binder.path(), facecolor='none', edgecolor=style['color'],
-                                            linestyle='--', linewidth=0.5, alpha=0.4, zorder=4, clip_on=False))
+    if candidate.binder is not None:
+        _draw_binder(ax, candidate, dev)
 
     ax.text(
         *candidate.position, candidate.text,
@@ -157,6 +149,38 @@ def _draw_label(G: nx.Graph, ax: Axes, candidate: Candidate, dev: bool = False):
         alpha=1.0,
         zorder=7,
     )
+
+def _draw_binder(ax: Axes, candidate: Candidate, dev: bool = False):
+    '''
+    Draw the binder of an overflow label (`BINDER_STYLE`) from its node to its
+    anchor, and the anchor (`ANCHOR_STYLE`: a filled dot, a ring or none) of
+    diameter √`V2_BINDER_DOT_SIZE` pt, the size the layout reserves for it. Dev
+    mode draws curved binders red.
+
+    Parameters
+    ----------
+    ax : Axes
+        the axes of the figure
+    candidate : Candidate
+        overflow label with a binder
+    dev : bool
+        whether to mark curved binders
+    '''
+    binder = candidate.binder
+    line = dict(BINDER_STYLE)
+    if dev and not binder.straight:
+        line.update(color='tab:red', alpha=0.9)
+    ax.add_patch(mpatches.PathPatch(binder.path(), facecolor='none', edgecolor=line['color'], linewidth=line['linewidth'],
+                                    linestyle=line['linestyle'], alpha=line['alpha'], capstyle=line['capstyle'],
+                                    zorder=4, clip_on=False))
+    shape = ANCHOR_STYLE['shape']
+    if shape is None:
+        return
+    edge = ANCHOR_STYLE['edgewidth']
+    size = max(np.sqrt(V2_BINDER_DOT_SIZE) - edge, 0.1) ** 2
+    face = 'white' if shape == 'ring' else ANCHOR_STYLE['color']
+    ax.scatter(*binder.end, s=size, facecolor=face, edgecolor=ANCHOR_STYLE['color'], linewidths=edge,
+               alpha=ANCHOR_STYLE['alpha'], zorder=6, clip_on=False)
 
 def _draw_slider(ax: Axes, label: SlidingLabel):
     '''
