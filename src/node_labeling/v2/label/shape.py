@@ -82,6 +82,50 @@ def _measure(tex: str, fontsize: float) -> BaseGeometry:
     ink = _fill_holes(unary_union(parts))
     return _fill_holes(ink.simplify(SHAPE_TOLERANCE_MM, preserve_topology=True))
 
+def measure_baselines(tex: str) -> Tuple[float, float]:
+    '''
+    Baselines of the first and the last row of a formatted label: the dvi
+    positions of the glyphs at the largest font size (superscripts are smaller).
+
+    Parameters
+    ----------
+    tex : str
+        formatted LaTeX label
+
+    Returns
+    -------
+    baselines : Tuple[float, float]
+        (first row, last row) heights in mm, relative to the drawing point
+        (as `measure_label_shape`)
+    '''
+    return _baselines(tex, float(matplotlib.rcParams['font.size']))
+
+@lru_cache(maxsize=None)
+def _baselines(tex: str, fontsize: float) -> Tuple[float, float]:
+    '''
+    Cached body of `measure_baselines`.
+
+    Parameters
+    ----------
+    tex : str
+        formatted LaTeX label
+    fontsize : float
+        size of the matplotlib text in pt
+
+    Returns
+    -------
+    baselines : Tuple[float, float]
+        (first row, last row) heights in mm
+    '''
+    _, oy = _baseline_origin(tex, fontsize)
+    with dviread.Dvi(TexManager.make_dvi(tex, fontsize), 72) as dvi:
+        page, = dvi
+    if not page.text:
+        return oy * PT_TO_MM, oy * PT_TO_MM
+    size = max(t.font_size for t in page.text)
+    ys = [(t.y + oy) * PT_TO_MM for t in page.text if t.font_size >= size - 1e-9]
+    return max(ys), min(ys)
+
 @lru_cache(maxsize=None)
 def _glyph(font_path: str, index: int) -> BaseGeometry:
     '''

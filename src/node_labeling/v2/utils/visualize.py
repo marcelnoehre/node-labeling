@@ -10,7 +10,7 @@ from shapely.geometry.base import BaseGeometry
 from typing import Dict, List, Tuple
 
 from node_labeling.utils.constants import (
-    BINDER_DOT_SIZE, CMAP, COLORBAR_WIDTH_IN, DPI, FIGURE_PADDING_MM, LINE_WIDTH, MM_PER_UNIT, NODE_SIZE
+    CMAP, COLORBAR_WIDTH_IN, DPI, FIGURE_PADDING_MM, LINE_WIDTH, MM_PER_UNIT, NODE_SIZE, V2_BINDER_DOT_SIZE
 )
 from node_labeling.models.label_type import LabelType
 from node_labeling.v2.label.sliding import SlidingLabel
@@ -138,7 +138,7 @@ def _draw_label(G: nx.Graph, ax: Axes, candidate: Candidate, dev: bool = False):
 
     binder = candidate.binder
     if binder is not None:
-        ax.scatter(*binder.end, color='grey', s=BINDER_DOT_SIZE, linewidths=0, zorder=6, alpha=0.8, clip_on=False)
+        ax.scatter(*binder.end, color='grey', s=V2_BINDER_DOT_SIZE, linewidths=0, zorder=6, alpha=0.8, clip_on=False)
         style = dict(color='grey', linestyle='--', linewidth=0.5, alpha=0.4, zorder=4)
         if dev and not binder.straight:
             style.update(color='tab:red', alpha=0.9)
@@ -161,7 +161,8 @@ def _draw_label(G: nx.Graph, ax: Axes, candidate: Candidate, dev: bool = False):
 def _draw_slider(ax: Axes, label: SlidingLabel):
     '''
     Dev view of a slider: the path of the label's center line point (dashed),
-    feasible positions (light, thick) and preferred ones (dark).
+    feasible positions (light, thick) and preferred ones (dark); the layer line
+    dotted.
 
     Parameters
     ----------
@@ -170,18 +171,22 @@ def _draw_slider(ax: Axes, label: SlidingLabel):
     label : SlidingLabel
         label with slider and feasible set
     '''
-    color = TYPE_COLORS[label.label_type] if not label.feasible.intervals.is_empty else '0.6'
+    tracks = [(label.slider, label.feasible, '--')]
+    if label.layer is not None:
+        tracks.append((label.layer.slider, label.layer.feasible, ':'))
+    for slider, feasible, style in tracks:
+        color = TYPE_COLORS[label.label_type] if not feasible.intervals.is_empty else '0.6'
 
-    def arc(a: float, b: float, **kw):
-        t = np.linspace(a, b, max(2, int((b - a) / 0.005)))
-        P = label.slider.positions(t) + [0.0, label.slider.center_y]
-        ax.plot(*P.T, solid_capstyle='butt', clip_on=False, **kw)
+        def arc(a: float, b: float, **kw):
+            t = np.linspace(a, b, max(2, int((b - a) / 0.005)))
+            P = slider.positions(t) + [0.0, slider.center_y]
+            ax.plot(*P.T, solid_capstyle='butt', clip_on=False, **kw)
 
-    arc(0.0, label.slider.length, color=color, linewidth=0.5, linestyle='--', zorder=3)
-    for a, b in label.feasible.intervals:
-        arc(a, b, color=color, linewidth=3.0, alpha=0.3, zorder=3)
-    for a, b in label.feasible.preferred:
-        arc(a, b, color=color, linewidth=1.4, zorder=3)
+        arc(0.0, slider.length, color=color, linewidth=0.5, linestyle=style, zorder=3)
+        for a, b in feasible.intervals:
+            arc(a, b, color=color, linewidth=3.0, alpha=0.3, zorder=3)
+        for a, b in feasible.preferred:
+            arc(a, b, color=color, linewidth=1.4, zorder=3)
 
 def plot_graph(
         G: nx.Graph,

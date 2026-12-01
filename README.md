@@ -80,6 +80,8 @@ labels = label('path/to/graph.graphml', cfg=Config(top_k=200))
 | | `k_rows` | Number of rows for layout |
 | | `max_row_chars` | Maximum characters per row |
 | | `padding_mm` | Label padding in mm (version 2). `None` scales 1.45 mm at 8 pt with the font size |
+| | `label_layers` | Labels above (below) nodes of one height share the baseline of their last (first) row; a label that does not fit there sits beside its node (version 2) |
+| | `node_association` | A label at its node keeps every other edge at least as far from its letters as its node; where that is impossible, both gaps are made as even as possible (version 2) |
 | **Grid**| `grid_step` | Grid step size |
 | | `min_label_dist` | Minimum label distance from drawing |
 | | `max_label_dist` | Maximum label distance from drawing |

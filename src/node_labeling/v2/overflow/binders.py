@@ -10,7 +10,7 @@ from shapely.strtree import STRtree
 from shapely.validation import make_valid
 
 from node_labeling.utils.config import Config
-from node_labeling.utils.constants import BINDER_DOT_SIZE, DOT_CLEARANCE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_RADIUS, NODE_SIZE
+from node_labeling.utils.constants import DOT_CLEARANCE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_RADIUS, NODE_SIZE, V2_BINDER_DOT_SIZE
 from node_labeling.v2.filter.shape_rules import Obstacles
 from node_labeling.v2.models.binder import Binder
 from node_labeling.v2.models.candidate import Candidate
@@ -21,7 +21,7 @@ BEND_STEP: float = 7.5
 MIN_EDGE_ANGLE: float = 15.0
 CONTROL_FRACTION: float = 1.0 / 3.0
 MAX_ROUTE_TRIES: int = 30
-DOT_RADIUS: float = np.sqrt(BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0 / MM_PER_UNIT
+DOT_RADIUS: float = np.sqrt(V2_BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0 / MM_PER_UNIT
 MARKER_RADIUS: float = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0 / MM_PER_UNIT
 ROUTE_ALTERNATIVES: int = 8
 

@@ -4,7 +4,7 @@ import shapely
 
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from typing import Tuple
+from typing import Optional, Tuple
 from shapely import affinity
 from shapely.geometry import Point, Polygon
 from shapely.geometry.base import BaseGeometry
@@ -12,9 +12,9 @@ from shapely.ops import nearest_points
 
 from node_labeling.utils.config import Config
 from node_labeling.utils.constants import (
-    BINDER_DOT_SIZE, DOT_GAP_MM, EDGE_CLEARANCE_MM, LABEL_DISTANCE, MM_PER_UNIT, PADDING_FONT_PT, PADDING_MM, SHAPE_TOLERANCE_MM
+    DOT_GAP_MM, EDGE_CLEARANCE_MM, LABEL_DISTANCE, MM_PER_UNIT, PADDING_FONT_PT, PADDING_MM, SHAPE_TOLERANCE_MM, V2_BINDER_DOT_SIZE
 )
-from node_labeling.v2.label.shape import measure_label_shape, font_size_pt
+from node_labeling.v2.label.shape import measure_baselines, measure_label_shape, font_size_pt
 
 @dataclass(frozen=True, eq=False)
 class LabelShape:
@@ -32,10 +32,14 @@ class LabelShape:
         distance to the letters
     padding : float
         padding (normalized units)
+    baselines : Optional[Tuple[float, float]]
+        heights of the baselines of the first and the last row, None if unknown
+        (then the top and the bottom of the letters stand in for them)
     '''
     ink: BaseGeometry
     pad: Polygon
     padding: float
+    baselines: Optional[Tuple[float, float]] = None
 
     @classmethod
     def from_tex(cls, tex: str, cfg: Config) -> 'LabelShape':
@@ -57,7 +61,7 @@ class LabelShape:
         return _label_shape(tex, padding_mm(cfg))
 
     @classmethod
-    def from_ink(cls, ink: BaseGeometry, padding: float) -> 'LabelShape':
+    def from_ink(cls, ink: BaseGeometry, padding: float, baselines: Optional[Tuple[float, float]] = None) -> 'LabelShape':
         '''
         Build the shape around a given ink geometry.
 
@@ -67,13 +71,55 @@ class LabelShape:
             ink geometry (normalized units)
         padding : float
             padding (normalized units)
+        baselines : Optional[Tuple[float, float]]
+            baselines of the first and the last row (normalized units)
 
         Returns
         -------
         shape : LabelShape
             ink and pad shape
         '''
-        return cls(ink=ink, pad=_grow(ink, padding), padding=padding)
+        return cls(ink=ink, pad=_grow(ink, padding), padding=padding, baselines=baselines)
+
+    @property
+    def first_baseline(self) -> float:
+        '''
+        Returns
+        -------
+        y : float
+            baseline of the first row (top of the letters if unknown)
+        '''
+        return self.baselines[0] if self.baselines else self.ink.bounds[3]
+
+    @property
+    def last_baseline(self) -> float:
+        '''
+        Returns
+        -------
+        y : float
+            baseline of the last row (bottom of the letters if unknown)
+        '''
+        return self.baselines[1] if self.baselines else self.ink.bounds[1]
+
+    @property
+    def ascent(self) -> float:
+        '''
+        Returns
+        -------
+        ascent : float
+            height of the letters above the baseline of the first row
+        '''
+        return self.ink.bounds[3] - self.first_baseline
+
+    @property
+    def descent(self) -> float:
+        '''
+        Returns
+        -------
+        descent : float
+            depth of the letters below the baseline of the last row
+        '''
+        return self.last_baseline - self.ink.bounds[1]
 
     def exp(self, node: Tuple[float, float]) -> Polygon:
         '''
@@ -136,7 +182,7 @@ class LabelShape:
         ring : Polygon
             grown ink, relative to the drawing point
         '''
-        dot_mm = math.sqrt(BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0
+        dot_mm = math.sqrt(V2_BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0
         return _grow(self.ink, min((dot_mm + DOT_GAP_MM) / MM_PER_UNIT, self.padding))
 
     def solid(self, clearance: float) -> BaseGeometry:
@@ -230,7 +276,8 @@ def _label_shape(tex: str, pad_mm: float) -> LabelShape:
         ink and pad shape (normalized units)
     '''
     ink = affinity.scale(measure_label_shape(tex), 1.0 / MM_PER_UNIT, 1.0 / MM_PER_UNIT, origin=(0, 0))
-    return LabelShape.from_ink(ink, pad_mm / MM_PER_UNIT)
+    first, last = measure_baselines(tex)
+    return LabelShape.from_ink(ink, pad_mm / MM_PER_UNIT, (first / MM_PER_UNIT, last / MM_PER_UNIT))
 
 def _grow(ink: BaseGeometry, distance: float) -> Polygon:
     '''

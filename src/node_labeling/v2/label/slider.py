@@ -10,6 +10,7 @@ from shapely.ops import substring
 from node_labeling.models.label_type import LabelType
 from node_labeling.utils.constants import MM_PER_UNIT, SHAPE_TOLERANCE_MM
 from node_labeling.v2.models.label_shape import LabelShape
+from node_labeling.v2.utils.intervals import IntervalSet
 
 @dataclass(frozen=True, eq=False)
 class Slider:
@@ -130,6 +131,66 @@ class Slider:
             arc length of the slider position closest to it
         '''
         return float(self.arc.project(Point(self.node[0] - position[0], self.node[1] - position[1])))
+
+    def heights(self, lo: float, hi: float) -> IntervalSet:
+        '''
+        Parameters
+        ----------
+        lo, hi : float
+            height range, relative to the drawing point
+
+        Returns
+        -------
+        t : IntervalSet
+            arc lengths at which the node lies in that height range (e.g. the
+            height of the letters: the label beside its node)
+        '''
+        c = np.asarray(self.arc.coords, dtype=float)
+        seg = np.hypot(*np.diff(c, axis=0).T)
+        t0 = np.concatenate([[0.0], np.cumsum(seg)])
+        out = []
+        for i, ((_, y0), (_, y1)) in enumerate(zip(c[:-1], c[1:])):
+            if y0 == y1:
+                if lo <= y0 <= hi:
+                    out.append((t0[i], t0[i + 1]))
+                continue
+            a, b = sorted(((lo - y0) / (y1 - y0), (hi - y0) / (y1 - y0)))
+            a, b = max(a, 0.0), min(b, 1.0)
+            if a <= b:
+                out.append((t0[i] + a * seg[i], t0[i] + b * seg[i]))
+        return IntervalSet(out)
+
+def layer_slider(node: Tuple[float, float], shape: LabelShape, label_type: LabelType, gap: float, reach: float) -> Slider:
+    '''
+    Drawing points of a label on its layer line: the baseline of the row next to
+    the node (intent: last row, label above the node; extent: first row, label
+    below) keeps the vertical distance `gap` from the node, so labels of one type at
+    nodes of one height share that line. The node may be anywhere above (below) the
+    letters and up to `reach` beyond their ends. A straight slider, parameterized by
+    arc length like the outline slider.
+
+    Parameters
+    ----------
+    node : Tuple[float, float]
+        node position
+    shape : LabelShape
+        label shape
+    label_type : LabelType
+        intent or extent
+    gap : float
+        vertical distance from the node to the baseline next to it
+    reach : float
+        how far the node may be beyond the ends of the letters (horizontally)
+
+    Returns
+    -------
+    slider : Slider
+        straight slider of the label
+    '''
+    x0, _, x1, _ = shape.ink.bounds
+    y = shape.last_baseline - gap if label_type == LabelType.INTENT else shape.first_baseline + gap
+    arc = LineString([(x0 - reach, y), (x1 + reach, y)])
+    return Slider(node=(float(node[0]), float(node[1])), arc=arc, closed=False, center_y=center_line(shape))
 
 def _grow_outline(pad: Polygon, r: float) -> Polygon:
     '''

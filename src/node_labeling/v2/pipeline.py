@@ -106,7 +106,7 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
 
     # continuous placement on the sliders
     start_time = time.perf_counter()
-    placed = place_labels(sliding_labels, obstacles)
+    placed = place_labels(sliding_labels, obstacles, cfg.node_association)
     direct = {lid: candidate for lid, candidate in placed.items() if candidate is not None}
     overflow = {
         L.label_id: Candidate(

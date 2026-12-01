@@ -21,6 +21,8 @@ class Config:
     k_rows: int = 2
     max_row_chars: int = 10
     padding_mm: Optional[float] = None
+    label_layers: bool = True           # labels above / below nodes of one height share a baseline (version 2)
+    node_association: bool = True       # labels at their node keep other edges at least as far as their node (version 2)
     # grid
     grid_step: float = 0.5
     min_label_dist: float = 1.0

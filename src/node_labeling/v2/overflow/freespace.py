@@ -10,7 +10,7 @@ from shapely.strtree import STRtree
 
 from node_labeling.models.label_type import LabelType
 from node_labeling.utils.config import Config
-from node_labeling.utils.constants import DOT_CLEARANCE_MM, EDGE_CLEARANCE_MM, FOREIGN_NODE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_GAP_MM, NODE_SIZE, PADDING_MM
+from node_labeling.utils.constants import DOT_CLEARANCE_MM, FOREIGN_NODE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_GAP_MM, NODE_SIZE, OVERFLOW_EDGE_CLEARANCE_MM, PADDING_MM
 from node_labeling.v2.filter.shape_rules import clearance_shape
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
@@ -44,9 +44,10 @@ def place_overflow(
     1. positions: drawing points on a `FREE_STEP_MM` grid within
        `cfg.overflow_radius_mm` of the node (doubled once if nothing fits),
        inside or outside the diagram, with the rules of the labels at their
-       nodes: the solid label (gaps between letters closed) `EDGE_CLEARANCE_MM`
-       from edges, `LABEL_DISTANCE` paddings to other labels, the own node
-       marker + `NODE_GAP_MM` from the letters;
+       nodes, except that the solid label (gaps between letters closed) keeps
+       `OVERFLOW_EDGE_CLEARANCE_MM` from edges (no node is next to it, so it
+       must not read as an edge's label); `LABEL_DISTANCE` paddings to other
+       labels, the own node marker + `NODE_GAP_MM` from the letters;
        other nodes at least `FOREIGN_NODE_MM` from the letters (Q9.6), so the
        label is not read as theirs
     2. quality, from the position alone (Q9.0): the half plane first (attribute
@@ -235,7 +236,7 @@ class _Context:
         ok = np.ones(len(P), dtype=bool)
         if not len(P):
             return ok
-        clear = clearance_shape(shape, shape.padding * EDGE_CLEARANCE_MM / PADDING_MM)
+        clear = clearance_shape(shape, shape.padding * OVERFLOW_EDGE_CLEARANCE_MM / PADDING_MM)
         hits = self.layout.obstacles.edge_tree.query(translate_many(clear, P), predicate='intersects')
         ok[hits[0]] = False
         idx = np.flatnonzero(ok)

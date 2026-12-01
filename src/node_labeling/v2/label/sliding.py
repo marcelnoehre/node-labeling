@@ -14,11 +14,11 @@ from node_labeling.utils.config import Config
 from node_labeling.utils.graph_lattice import GraphLattice
 from node_labeling.utils.constants import (
     EDGE_CLEARANCE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_GAP_MM, NODE_SIZE, PADDING_MM, PLACEMENT_STEP_MM,
-    SLIDER_STEP_MM, SLIDER_TOL_MM, V2_ROW_BREAK
+    SHAPE_TOLERANCE_MM, SLIDER_STEP_MM, SLIDER_TOL_MM, V2_ROW_BREAK
 )
 from node_labeling.v2.filter.shape_rules import LabelRules, Obstacles
 from node_labeling.v2.label.feasible import Feasible, feasible_set
-from node_labeling.v2.label.slider import Slider
+from node_labeling.v2.label.slider import Slider, layer_slider
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.utils.intervals import IntervalSet
@@ -26,6 +26,28 @@ from node_labeling.v2.utils.shapes import translate_many
 
 CLEARANCE_CAP: float = 2.0
 TIE_CLEARANCE: float = 1.0
+LAYER_REACH: float = 1.0
+TRACK_RUNS: int = 1_000_000
+MARKER_MM: float = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0
+ASSOCIATION_REACH_MM: float = 3.0
+
+@dataclass(eq=False)
+class Track:
+    '''
+    A slider with its rules and its feasible positions.
+
+    Attributes
+    ----------
+    slider : Slider
+        slider
+    rules : LabelRules
+        fixed rules at the slider positions
+    feasible : Feasible
+        feasible positions on the slider
+    '''
+    slider: Slider
+    rules: LabelRules
+    feasible: Feasible
 
 @dataclass(eq=False)
 class SlidingLabel:
@@ -50,6 +72,12 @@ class SlidingLabel:
         fixed rules
     feasible : Feasible
         feasible positions on the slider
+    layer : Optional[Track]
+        positions on the layer line (`layer_slider`), None for general labels or
+        without `Config.label_layers`
+    beside : Optional[IntervalSet]
+        with a layer line: the part of the outline slider beside the node (node at
+        the height of the letters)
     '''
     label_id: int
     node_id: Hashable
@@ -59,6 +87,8 @@ class SlidingLabel:
     slider: Slider
     rules: LabelRules
     feasible: Feasible
+    layer: Optional[Track] = None
+    beside: Optional[IntervalSet] = None
 
 def collect_labels(lattice: GraphLattice, cfg: Config) -> List[Tuple[int, Hashable, LabelType, str]]:
     '''
@@ -104,6 +134,16 @@ def prepare_labels(
     center keeps at least the marker radius + `NODE_GAP_MM` from the letters
     (slider node radius), so the node marker never touches the label.
 
+    With `cfg.label_layers`, intent and extent labels also get positions on a
+    layer line (`layer_slider`, the node up to `LAYER_REACH` paddings beyond the
+    letters): the baseline next to the node keeps one distance from the node for
+    all labels of that type at nodes of one height, the smallest at which the
+    tallest (intent: deepest) letters of these labels keep the node gap. Of their
+    outline slider, `place_labels` uses only the positions beside the node (node
+    at the height of the letters, `beside`), so a label is either on its layer line
+    or beside its node and labels in one layer share their baseline (unless the
+    node association rule needs the rest of the outline, see `place_labels`).
+
     Parameters
     ----------
     G : nx.Graph
@@ -120,19 +160,37 @@ def prepare_labels(
     labels : List[SlidingLabel]
         labels with sliders and feasible sets
     '''
-    marker_mm = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0
+    step, tol = SLIDER_STEP_MM / MM_PER_UNIT, SLIDER_TOL_MM / MM_PER_UNIT
+    labels = list(labels)
+    shapes = [LabelShape.from_tex(text, cfg) for *_, text in labels]
+    layer_key = lambda nid, label_type: (label_type, round(float(G.nodes[nid]['pos'][1]), 6))
+    depth: Dict[Tuple[LabelType, float], float] = {}
+    if cfg.label_layers:
+        for (_, nid, label_type, _), shape in zip(labels, shapes):
+            if label_type != LabelType.GENERAL:
+                key = layer_key(nid, label_type)
+                d = shape.descent if label_type == LabelType.INTENT else shape.ascent
+                depth[key] = max(depth.get(key, 0.0), d)
     out = []
-    for lid, nid, label_type, text in labels:
-        shape = LabelShape.from_tex(text, cfg)
-        node_radius = max(0.0, (marker_mm + NODE_GAP_MM) / MM_PER_UNIT - shape.padding)
-        slider = Slider.build(G.nodes[nid]['pos'], shape, label_type, node_radius)
+    for (lid, nid, label_type, text), shape in zip(labels, shapes):
+        node = G.nodes[nid]['pos']
+        node_radius = max(0.0, (MARKER_MM + NODE_GAP_MM) / MM_PER_UNIT - shape.padding)
+        slider = Slider.build(node, shape, label_type, node_radius)
         clearance = shape.padding * EDGE_CLEARANCE_MM / PADDING_MM
         rules = LabelRules(obstacles, nid, shape, label_type, slider, clearance)
-        feasible = feasible_set(slider, rules, SLIDER_STEP_MM / MM_PER_UNIT, SLIDER_TOL_MM / MM_PER_UNIT)
-        out.append(SlidingLabel(lid, nid, label_type, text, shape, slider, rules, feasible))
+        feasible = feasible_set(slider, rules, step, tol)
+        layer = beside = None
+        if layer_key(nid, label_type) in depth:
+            gap = shape.padding + node_radius + depth[layer_key(nid, label_type)]
+            ls = layer_slider(node, shape, label_type, gap, LAYER_REACH * shape.padding)
+            lr = LabelRules(obstacles, nid, shape, label_type, ls, clearance)
+            layer = Track(ls, lr, feasible_set(ls, lr, step, tol))
+            _, y0, _, y1 = shape.ink.bounds
+            beside = slider.heights(y0, y1)
+        out.append(SlidingLabel(lid, nid, label_type, text, shape, slider, rules, feasible, layer, beside))
     return out
 
-def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, Optional[Candidate]]:
+def place_labels(labels: List[SlidingLabel], obstacles: Obstacles, association: bool = False) -> Dict[int, Optional[Candidate]]:
     '''
     Choose one position per label on its feasible set, so that no two labels
     come closer than `LABEL_DISTANCE` paddings (spacers do not overlap;
@@ -140,25 +198,39 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
 
     1. a label with a position that no other unplaced label can reach is placed
        there (largest clearance up to `TIE_CLEARANCE` paddings, then the middle
-       of the free stretch). Labels with preferred positions left (neighbor
-       rule) only take free preferred ones.
+       of the free stretch). Labels with associated positions left only take
+       free associated ones, then labels with preferred positions left
+       (neighbor rule) only take free preferred ones of these, then labels with
+       positions on their layer line left only take free ones there.
     2. otherwise the most constrained label (fewest feasible positions) is placed
        where it removes the fewest positions from the others: first by the
-       number of labels it would leave without any position, then preferred
-       before not preferred, then by the removed length (ties as in step 1).
-       So the neighbor rule never costs a label its place.
+       number of labels it would leave without any position, then associated
+       before not, then preferred before not preferred, then on the layer line
+       before beside the node before elsewhere, then by the removed length (ties
+       as in step 1). So none of these preferences ever costs a label its place.
     3. positions of other labels whose spacer meets the placed spacer are removed;
        labels without positions become overflow labels
     4. overflow retry (T6.5): a label without position is placed after all if
        every placed label in its way can slide to a free position of its own
-       (each blocker moves once): fewest moves, then preferred, then the least
-       sliding. Repeated until nothing changes.
+       (each blocker moves once): fewest moves, then associated, then preferred,
+       then on the layer line, then the least sliding. Repeated until nothing
+       changes.
     5. refinement (T6.5): every placed label slides within its free positions to
-       the best one by the tie order of step 1 (preferred, capped clearance,
-       middle), a few rounds.
+       the best one by the tie order of step 1 (association, preferred, on the
+       layer line, capped clearance, middle), a few rounds.
 
-    The feasible sets are sampled every `PLACEMENT_STEP_MM` (interval ends
-    included); spacer overlaps are tested exactly between these samples.
+    Node association (`association`, `_association`): a position is associated
+    if the letters are at least as far from every edge not at the label's node as
+    from the node marker; among the others, the one closest to that (both gaps
+    as even as possible) is best. It ranks before the neighbor rule: an edge of
+    the label's own node near the letters does not make it misread, an edge of
+    another node does. A label with a layer line also gets the
+    outline positions off its line and beside its node if none of its positions
+    on the line or beside the node is associated.
+
+    The feasible sets (outline slider and layer line) are sampled every
+    `PLACEMENT_STEP_MM` (interval ends included); spacer overlaps are tested
+    exactly between these samples.
 
     Parameters
     ----------
@@ -166,6 +238,8 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
         labels with feasible sets
     obstacles : Obstacles
         fixed obstacles (for the clearance)
+    association : bool
+        whether to apply the node association rule
 
     Returns
     -------
@@ -174,25 +248,45 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
     '''
     step = PLACEMENT_STEP_MM / MM_PER_UNIT
     K = len(labels)
-    ts, pos, run_id, prefs = [], [], [], []
+    ts, pos, run_id, prefs, tracks, levels, margins = [], [], [], [], [], [], []
     for L in labels:
-        t, rid = _sample(L.feasible, step)
-        P = L.slider.positions(t) if len(t) else np.empty((0, 2))
-        pref = np.zeros(len(t), dtype=bool)
-        if len(t):
-            ok = L.rules.base_ok(t, P)
-            t, P, rid = t[ok], P[ok], rid[ok]
-            pref = L.rules.neighbor_ok(t, P)
-        ts.append(t)
-        pos.append(P)
-        run_id.append(rid)
-        prefs.append(pref)
+        T, Ps, R, Pr, Tr, Lv = [], [], [], [], [], []
+        for i, (track, level) in enumerate(_tracks(L)):
+            t, rid = _sample(track.feasible, step)
+            P = track.slider.positions(t) if len(t) else np.empty((0, 2))
+            pref = np.zeros(len(t), dtype=bool)
+            if len(t):
+                ok = track.rules.base_ok(t, P)
+                t, P, rid = t[ok], P[ok], rid[ok]
+                pref = track.rules.neighbor_ok(t, P)
+            T.append(t)
+            Ps.append(P)
+            R.append(rid + i * TRACK_RUNS)
+            Pr.append(pref)
+            Tr.append(np.full(len(t), i))
+            Lv.append(np.full(len(t), level))
+        T, Ps, R, Pr, Tr, Lv = (np.concatenate(x) for x in (T, Ps, R, Pr, Tr, Lv))
+        margin = _association(L, Ps, obstacles) if association else np.zeros(len(T))
+        if L.layer is not None:
+            upper = Lv >= 1
+            keep = upper | (association and upper.any() and not (margin[upper] == 0.0).any())
+            T, Ps, R, Pr, Tr, Lv, margin = (x[keep] for x in (T, Ps, R, Pr, Tr, Lv, margin))
+        ts.append(T)
+        pos.append(Ps)
+        run_id.append(R)
+        prefs.append(Pr)
+        tracks.append(Tr)
+        levels.append(Lv)
+        margins.append(margin)
 
     counts = np.array([len(t) for t in ts], dtype=int)
     start = np.concatenate([[0], np.cumsum(counts)])
     N = int(start[-1])
     owner = np.repeat(np.arange(K), counts)
     preferred = np.concatenate(prefs) if N else np.empty(0, dtype=bool)
+    track = np.concatenate(tracks) if N else np.empty(0, dtype=int)
+    level = np.concatenate(levels) if N else np.empty(0, dtype=int)
+    assoc = np.concatenate(margins) if N else np.empty(0)
     spacers = np.concatenate([translate_many(L.shape.spacer, P) for L, P in zip(labels, pos)]) if N else np.empty(0, dtype=object)
 
     if N:
@@ -235,11 +329,17 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
 
     def keys(k: int, gs: np.ndarray) -> np.ndarray:
         room = np.minimum(clearance(k, gs), TIE_CLEARANCE * labels[k].shape.padding)
-        return np.column_stack([preferred[gs], room, _middle(ts[k], run_id[k], gs - start[k])])
+        return np.column_stack([assoc[gs], preferred[gs], level[gs], room, _middle(ts[k], run_id[k], gs - start[k])])
 
     def best(k: int, gs: np.ndarray) -> int:
-        key = keys(k, gs)
-        return int(gs[np.lexsort((-key[:, 2], -key[:, 1], -key[:, 0]))[0]])
+        return int(gs[_ranked(keys(k, gs))[0]])
+
+    def slide(g: int, hs: np.ndarray) -> np.ndarray:
+        k = owner[g]
+        d = np.hypot(*(pos[k][hs - start[k]] - pos[k][g - start[k]]).T)
+        same = track[hs] == track[g]
+        d[same] = np.abs(ts[k][hs[same] - start[k]] - ts[k][g - start[k]])
+        return d
 
     def local_min(k: int) -> float:
         reach = 2 * CLEARANCE_CAP * labels[k].shape.padding
@@ -264,8 +364,7 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
                     continue
                 idx = np.arange(start[k], start[k + 1])
                 idx = idx[alive[idx]]
-                if preferred[idx].any():
-                    idx = idx[preferred[idx]]
+                idx = _favoured(idx, preferred, assoc, level)
                 free = idx[nbr_alive[idx] == 0]
                 if len(free):
                     place(k, best(k, free))
@@ -276,15 +375,15 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
         k = min(unplaced, key=lambda j: (alive_cnt[j], labels[j].label_id))
         idx = np.arange(start[k], start[k + 1])
         cand = idx[alive[idx]]
-        loss = np.empty((len(cand), 3))
+        loss = np.empty((len(cand), 5))
         for c, g in enumerate(cand):
             nb = nbrs(g)
             nb = nb[alive[nb]]
             removed = np.bincount(owner[nb], minlength=K)
             hit = removed > 0
-            loss[c] = (np.count_nonzero(removed[hit] == alive_cnt[hit]), not preferred[g], removed.sum())
+            loss[c] = (np.count_nonzero(removed[hit] == alive_cnt[hit]), assoc[g] < 0.0, not preferred[g], 2 - level[g], removed.sum())
         top = np.ones(len(cand), dtype=bool)
-        for col in range(3):
+        for col in range(5):
             top &= loss[:, col] == loss[top, col].min()
         place(k, best(k, cand[top]))
 
@@ -292,7 +391,7 @@ def place_labels(labels: List[SlidingLabel], obstacles: Obstacles) -> Dict[int, 
     for g in chosen.values():
         occupancy.add(g)
     samples_of = lambda k: np.arange(start[k], start[k + 1])
-    _retry_overflow(chosen, occupancy, samples_of, owner, ts, start, preferred, counts)
+    _retry_overflow(chosen, occupancy, samples_of, owner, preferred, assoc, level, counts, slide)
     _refine(chosen, occupancy, samples_of, keys, local_min)
 
     placed: Dict[int, Optional[Candidate]] = {}
@@ -333,17 +432,19 @@ def _retry_overflow(
         occupancy: _Occupancy,
         samples_of,
         owner: np.ndarray,
-        ts: List[np.ndarray],
-        start: np.ndarray,
         preferred: np.ndarray,
-        counts: np.ndarray
+        assoc: np.ndarray,
+        level: np.ndarray,
+        counts: np.ndarray,
+        slide
 ):
     '''
     Place labels without position after all, if every placed label in the way can
     slide to a free position of its own (one move per blocker). Among the
-    possible positions: fewest moves, then fewest positions that miss the
-    neighbor rule, then the least sliding (sum of |Δt|). Updates `chosen` and
-    `occupancy` in place.
+    possible positions: fewest moves, then fewest not associated, then fewest
+    positions that miss the neighbor rule, then the most on layer lines, then
+    the least sliding.
+    Updates `chosen` and `occupancy` in place.
 
     Parameters
     ----------
@@ -355,16 +456,18 @@ def _retry_overflow(
         sample indices of a label
     owner : np.ndarray
         label of every sample
-    ts : List[np.ndarray]
-        slider arc length of every sample, per label
-    start : np.ndarray
-        index of the first sample of every label
     preferred : np.ndarray
         whether every sample passes the neighbor rule
+    assoc : np.ndarray
+        node association margin of every sample (0 = associated)
+    level : np.ndarray
+        harmony level of every sample (2 layer line, 1 beside the node, 0 elsewhere)
     counts : np.ndarray
         number of samples per label
+    slide : Callable[[int, np.ndarray], np.ndarray]
+        sliding distance from a sample to other samples of its label (arc length
+        on one slider, straight distance between the outline slider and the layer line)
     '''
-    t_of = lambda g: ts[owner[g]][g - start[owner[g]]]
     occupied = set(chosen.values())
     changed = True
     while changed:
@@ -383,9 +486,8 @@ def _retry_overflow(
                     if not len(alts):
                         ok = False
                         break
-                    if preferred[alts].any():
-                        alts = alts[preferred[alts]]
-                    g2 = int(alts[np.argmin(np.abs(ts[owner[h]][alts - start[owner[h]]] - t_of(h)))])
+                    alts = _favoured(alts, preferred, assoc, level)
+                    g2 = int(alts[np.argmin(slide(h, alts))])
                     occupancy.add(g2)
                     moves.append((h, g2))
                 for _, g2 in moves:
@@ -395,8 +497,10 @@ def _retry_overflow(
                     occupancy.add(h)
                 if not ok:
                     continue
-                key = (len(moves), int(not preferred[g]) + sum(int(not preferred[g2]) for _, g2 in moves),
-                       sum(abs(t_of(g2) - t_of(h)) for h, g2 in moves))
+                key = (len(moves), int(assoc[g] < 0.0) + sum(int(assoc[g2] < 0.0) for _, g2 in moves),
+                       int(not preferred[g]) + sum(int(not preferred[g2]) for _, g2 in moves),
+                       int(2 - level[g]) + sum(int(2 - level[g2]) for _, g2 in moves),
+                       sum(float(slide(h, np.array([g2]))[0]) for h, g2 in moves))
                 if best_option is None or key < best_option[0]:
                     best_option = (key, g, moves)
             if best_option is None:
@@ -416,7 +520,8 @@ def _retry_overflow(
 def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, local_min, rounds: int = 3):
     '''
     Let every placed label slide to its best free position (tie order of the
-    placement: preferred, capped clearance, middle of the free stretch), a few rounds
+    placement: association, preferred, on the layer line, capped clearance, middle
+    of the free stretch), a few rounds
     or until nothing moves. A move is kept only if it is a strict improvement for
     the label and the smallest clearance among the label and its neighbors does
     not drop (moving away from an edge must not crowd a neighbor). Updates
@@ -431,7 +536,7 @@ def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, loc
     samples_of : Callable[[int], np.ndarray]
         sample indices of a label
     keys : Callable[[int, np.ndarray], np.ndarray]
-        (preferred, capped clearance, middle) per given sample of a label
+        (association, preferred, harmony level, capped clearance, middle) per given sample of a label
     local_min : Callable[[int], float]
         smallest clearance among a label and its neighbors at the current positions
     rounds : int
@@ -444,7 +549,7 @@ def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, loc
             occupancy.remove(g0)
             free = occupancy.free(samples_of(k))
             key = keys(k, free)
-            i = int(np.lexsort((-key[:, 2], -key[:, 1], -key[:, 0]))[0])
+            i = int(_ranked(key)[0])
             i0 = int(np.flatnonzero(free == g0)[0])
             g = int(free[i])
             if g != g0 and tuple(key[i]) > tuple(key[i0]):
@@ -458,6 +563,102 @@ def _refine(chosen: Dict[int, int], occupancy: _Occupancy, samples_of, keys, loc
             moved |= g != g0
         if not moved:
             break
+
+def _tracks(L: SlidingLabel) -> List[Tuple[Track, int]]:
+    '''
+    Parameters
+    ----------
+    L : SlidingLabel
+        label
+
+    Returns
+    -------
+    tracks : List[Tuple[Track, int]]
+        the label's tracks with their harmony level: outline beside the node 1,
+        layer line 2, rest of the outline 0 (without a layer line: the whole
+        outline, level 2)
+    '''
+    if L.layer is None:
+        return [(Track(L.slider, L.rules, L.feasible), 2)]
+    rest, a = [], 0.0
+    for lo, hi in L.beside:
+        rest.append((a, lo))
+        a = hi
+    rest = IntervalSet(rest + [(a, L.slider.length)])
+    part = lambda s: Feasible(L.feasible.intervals.intersection(s), L.feasible.preferred.intersection(s))
+    return [(Track(L.slider, L.rules, part(L.beside)), 1), (L.layer, 2), (Track(L.slider, L.rules, part(rest)), 0)]
+
+def _favoured(idx: np.ndarray, preferred: np.ndarray, assoc: np.ndarray, level: np.ndarray) -> np.ndarray:
+    '''
+    Parameters
+    ----------
+    idx : np.ndarray
+        sample indices of one label
+    preferred, assoc, level : np.ndarray
+        neighbor rule, association margin and harmony level of every sample
+
+    Returns
+    -------
+    idx : np.ndarray
+        the associated samples if any, of these the preferred ones if any, of
+        these the ones of the highest harmony level
+    '''
+    if (assoc[idx] == 0.0).any():
+        idx = idx[assoc[idx] == 0.0]
+    if preferred[idx].any():
+        idx = idx[preferred[idx]]
+    if len(idx):
+        idx = idx[level[idx] == level[idx].max()]
+    return idx
+
+def _association(label: SlidingLabel, positions: np.ndarray, obstacles: Obstacles) -> np.ndarray:
+    '''
+    Node association margin: how much closer the letters are to the nearest edge
+    not at the label's node than to the node marker, min(edge gap - node gap, 0);
+    0 (associated) within `SHAPE_TOLERANCE_MM`. Edges farther than
+    `ASSOCIATION_REACH_MM` count as that far.
+
+    Parameters
+    ----------
+    label : SlidingLabel
+        label
+    positions : np.ndarray
+        (n, 2) drawing points
+    obstacles : Obstacles
+        fixed obstacles
+
+    Returns
+    -------
+    margin : np.ndarray
+        margin per position (normalized units, <= 0)
+    '''
+    if not len(positions):
+        return np.zeros(0)
+    inks = translate_many(label.shape.ink, positions)
+    node_gap = shapely.distance(inks, shapely.points(np.asarray(label.slider.node))) - MARKER_MM / MM_PER_UNIT
+    reach = ASSOCIATION_REACH_MM / MM_PER_UNIT
+    edge_gap = np.full(len(positions), reach)
+    i, j = obstacles.edge_tree.query(inks, predicate='dwithin', distance=reach)
+    other = np.array([label.node_id not in obstacles.edge_ends[e] for e in j], dtype=bool)
+    if other.any():
+        np.minimum.at(edge_gap, i[other], shapely.distance(inks[i[other]], obstacles.edges[j[other]]))
+    margin = np.minimum(edge_gap - node_gap, 0.0)
+    margin[margin >= -SHAPE_TOLERANCE_MM / MM_PER_UNIT] = 0.0
+    return margin
+
+def _ranked(key: np.ndarray) -> np.ndarray:
+    '''
+    Parameters
+    ----------
+    key : np.ndarray
+        (n, m) keys, larger is better, first column first
+
+    Returns
+    -------
+    order : np.ndarray
+        row indices from best to worst (stable)
+    '''
+    return np.lexsort(tuple(-key[:, i] for i in range(key.shape[1] - 1, -1, -1)))
 
 def _sample(feasible: Feasible, step: float) -> Tuple[np.ndarray, np.ndarray]:
     '''
