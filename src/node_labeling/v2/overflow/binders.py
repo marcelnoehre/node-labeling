@@ -300,6 +300,7 @@ def conflicts(
 ) -> Conflicts:
     '''
     Count the conflicts of a binder (v1's `binding_line_valid` rules on shapes, as counts).
+    The binders already placed must not cross the label either.
 
     Parameters
     ----------
@@ -330,6 +331,7 @@ def conflicts(
         if o_lid == lid or other.binder is None:
             continue
         hard += line.intersects(other.body if soft else other.exp)
+        hard += other.binder.line.intersects(candidate.body if soft else candidate.exp)
         binder_cross += line.crosses(other.binder.line)
 
     tree = layout.body_tree if soft else layout.pad_tree
@@ -394,7 +396,8 @@ def binder_valid(
 def _dot_fault(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate]) -> int:
     '''
     Whether the binder dot comes closer than `DOT_CLEARANCE_MM` to an edge, a node
-    marker, the letters of another label, another binder or its dot.
+    marker, the letters of another label, another binder or its dot, or the
+    binder passes that close to the dot of another label.
 
     Parameters
     ----------
@@ -430,6 +433,8 @@ def _dot_fault(layout: Layout, lid: int, candidate: Candidate, binder: Binder, o
         if disc.intersects(other.ink) or disc.intersects(other.binder.line):
             return 1
         if end.distance(Point(other.binder.end)) < 2 * DOT_RADIUS + clear:
+            return 1
+        if binder.line.distance(Point(other.binder.end)) < DOT_RADIUS + clear:
             return 1
     return 0
 

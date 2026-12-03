@@ -31,6 +31,14 @@ TOP_SPOTS: int = 400
 BALANCE_RADIUS_MM: float = 3.0
 BALANCE_STEP_MM: float = 0.5
 BALANCE_PASSES: int = 2
+GAP_WEIGHT: float = 2.0
+GAP_TIER: float = TIER / 10.0
+GAP_EPS: float = 1e-6
+GAP_RETRIES: int = 3
+GAP_MARGIN_MM: float = 8.0
+GAP_MARGIN_DEG: float = 25.0
+GAP_PROBE: float = 1e-3
+INSIDE: int = -(2 ** 30)
 
 def place_overflow(
         layout: Layout,
@@ -60,7 +68,26 @@ def place_overflow(
        from a neighbour that is too close and sits in the middle of a tight gap,
        but is not pulled away from its node into open space
     3. choice: every label takes its best position; where two choices collide, the
-       label that would lose more by moving keeps its position (one per round)
+       label that would lose more by moving keeps its position (one per round).
+       Gaps: steps 3–5 run twice. The first run (keys as above) only decides
+       where each label outside the diagram leaves it (its gap: the boundary segment its straight binder crosses, or
+       the boundary node it starts from). The labels of one gap get evenly spaced
+       targets for their centres, in their order: i / (n + 1) along the segment
+       (the label centre projected onto it, so the label itself sits in the
+       middle, not just its binder), or directions dividing the outside angle at
+       the boundary node; each label owns
+       the slot between the midpoints to its neighbours' targets and may cross
+       anywhere in it `GAP_MARGIN_MM` (`GAP_MARGIN_DEG`) from the slot borders
+       (`_zones`; a short slot shrinks to its target, so a single label in a short
+       gap sits at its middle). From then on every position costs `GAP_WEIGHT`
+       per mm the label centre lies outside its zone (for a boundary node: its
+       distance from the zone's angle range); within the zone closeness decides;
+       positions in another gap or inside the diagram rank `GAP_TIER` behind. The
+       second run (steps 3–5 with these keys; skipped if every label already
+       crosses within its zone) is kept if no label ends up worse
+       (not placed, or no acceptable binder where the first run had one);
+       otherwise those labels lose their targets, the targets are spread again
+       and the second run repeats (at most `GAP_RETRIES` times)
     4. refinement: `BALANCE_PASSES` passes within `BALANCE_RADIUS_MM` on a
        `BALANCE_STEP_MM` grid in which the other overflow labels count for the
        balance too (so neighbours share the space), then one pass within one grid
@@ -101,7 +128,67 @@ def place_overflow(
         if not len(P):
             P, key = context.spots(overflow[lid], 2 * cfg.overflow_radius_mm)
         spots[lid] = (P, key)
+    result, chosen, forced = _place(layout, overflow, spots, context, cfg)
+    first = {lid: result[lid] for lid in chosen if lid not in forced}
+    context.set_targets(first)
+    for _ in range(GAP_RETRIES):
+        if not any(context.gap_cost(c, np.asarray([c.position]))[0] > 0.0 for c in first.values()):
+            break
+        gap_spots = {lid: (P, key + context.gap_cost(overflow[lid], P)) for lid, (P, key) in spots.items()}
+        result2, chosen2, forced2 = _place(layout, overflow, gap_spots, context, cfg)
+        worse = [lid for lid in overflow if (lid in chosen and lid not in chosen2) or (lid in forced2 and lid not in forced)]
+        if not worse:
+            result, chosen, forced, spots = result2, chosen2, forced2, gap_spots
+            break
+        for lid in worse:
+            first.pop(lid, None)
+        context.targets = {}
+        context.set_targets(first)
+    for lid in lids:
+        if lid not in chosen:
+            warnings.warn(f'Label {lid} ({overflow[lid].text!r}) could not be placed and is drawn at its node')
+    result = straighten(layout, result, [], cfg)
 
+    dev = {lid: [(overflow[lid].moved(p), float(k)) for p, k in zip(*spots[lid])] for lid in lids}
+    return result, dev
+
+def _place(
+        layout: Layout,
+        overflow: Dict[int, Candidate],
+        spots: Dict[int, Tuple[np.ndarray, np.ndarray]],
+        context: '_Context',
+        cfg: Config
+) -> Tuple[Dict[int, Candidate], Dict[int, int], set]:
+    '''
+    Steps 3–5 of `place_overflow` for given position keys.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    overflow : Dict[int, Candidate]
+        overflow labels (at their nodes)
+    spots : Dict[int, Tuple[np.ndarray, np.ndarray]]
+        positions and keys per label
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+
+    Returns
+    -------
+    result : Dict[int, Candidate]
+        overflow labels with position and binder
+    chosen : Dict[int, int]
+        chosen position index per placed label
+    forced : set
+        labels whose binder has conflicts (no acceptable binder found)
+    '''
+    lids = sorted(overflow)
+    chosen: Dict[int, int] = {}
+    order: List[int] = []
+    placed: Dict[int, Candidate] = {}
+    result = dict(overflow)
     dead = {lid: np.zeros(len(spots[lid][0]), dtype=bool) for lid in lids}
     for round_ in range(MAX_ROUNDS):
         alive = {lid: np.flatnonzero(~dead[lid]) for lid in lids}
@@ -128,16 +215,13 @@ def place_overflow(
             P = spots[lid][0]
             dead[lid] |= np.hypot(*(P - P[chosen[lid]]).T) <= DEAD_RADIUS_MM / MM_PER_UNIT
 
+    forced = set()
     for lid in order:
         if result[lid].binder is None:
-            result[lid] = _with_binder(layout, lid, placed[lid], spots[lid], result, placed, context, cfg)
-    for lid in lids:
-        if lid not in chosen:
-            warnings.warn(f'Label {lid} ({overflow[lid].text!r}) could not be placed and is drawn at its node')
-    result = straighten(layout, result, [], cfg)
-
-    dev = {lid: [(overflow[lid].moved(p), float(k)) for p, k in zip(*spots[lid])] for lid in lids}
-    return result, dev
+            result[lid], ok = _with_binder(layout, lid, placed[lid], spots[lid], result, placed, context, cfg)
+            if not ok:
+                forced.add(lid)
+    return result, chosen, forced
 
 class _Context:
     '''
@@ -158,6 +242,157 @@ class _Context:
         self.keep = self.marker + NODE_GAP_MM / MM_PER_UNIT
         segs = np.array([np.asarray(e.coords) for e in obst.edges], dtype=float).reshape(-1, 2, 2)
         self.segs = np.concatenate([segs] + [_hull_segments(c) for c in direct])
+        self.ring = np.asarray(self.hull.exterior.coords, dtype=float) if self.hull is not None else None
+        self.ring_line = shapely.LineString(self.ring) if self.ring is not None else None
+        if self.ring is not None:
+            self.ring_t = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(self.ring, axis=0).T))])
+        self.targets: Dict[int, Tuple[int, float, float]] = {}
+
+    def exits(self, candidate: Candidate, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        '''
+        Where the straight binder (node to the attachment nearest to it) leaves
+        the diagram at each position.
+
+        Parameters
+        ----------
+        candidate : Candidate
+            overflow label
+        P : np.ndarray
+            (n, 2) drawing points
+
+        Returns
+        -------
+        gaps : np.ndarray
+            index i of the boundary segment (ring[i] to ring[i + 1]) it crosses
+            last, -1 - v if it starts at boundary node v and crosses nothing
+            else, `INSIDE` for labels inside the diagram
+        crossings : np.ndarray
+            (n, 2) crossing points (NaN inside)
+        ends : np.ndarray
+            (n, 2) binder ends (NaN inside)
+        '''
+        n = len(P)
+        gaps = np.full(n, INSIDE)
+        crossings = np.full((n, 2), np.nan)
+        ends = np.full((n, 2), np.nan)
+        if self.ring is None or not n:
+            return gaps, crossings, ends
+        x0, y0, x1, y1 = candidate.shape.ink.bounds
+        idx = np.flatnonzero(~shapely.contains_xy(self.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0))
+        if not len(idx):
+            return gaps, crossings, ends
+        node = np.asarray(candidate.node_pos, dtype=float)
+        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P[idx]])], dtype=float)
+        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
+        coords, which = shapely.get_coordinates(shapely.intersection(lines, self.ring_line), return_index=True)
+        if not len(coords):
+            return gaps, crossings, ends
+        order = np.lexsort((np.hypot(*(coords - node).T), which))
+        coords, which = coords[order], which[order]
+        last = np.r_[which[1:] != which[:-1], True]
+        k, C = which[last], coords[last]
+        t = shapely.line_locate_point(self.ring_line, shapely.points(C))
+        seg = np.clip(np.searchsorted(self.ring_t, t, side='right') - 1, 0, len(self.ring) - 2)
+        at_node = np.hypot(*(C - node).T) < GAP_EPS
+        if at_node.any():
+            v = int(np.argmin(np.hypot(*(self.ring[:-1] - node).T)))
+            seg = np.where(at_node, -1 - v, seg)
+        gaps[idx[k]] = seg
+        crossings[idx[k]] = C
+        ends[idx[k]] = E[k]
+        return gaps, crossings, ends
+
+    def set_targets(self, placed: Dict[int, Candidate]):
+        '''
+        Gap targets (see `place_overflow`, step 3) from the labels at their first
+        positions.
+
+        Parameters
+        ----------
+        placed : Dict[int, Candidate]
+            overflow labels at their first positions
+        '''
+        groups: Dict[int, List[Tuple[int, np.ndarray]]] = {}
+        for lid, c in placed.items():
+            g, _, _ = self.exits(c, np.asarray([c.position], dtype=float))
+            if g[0] != INSIDE:
+                groups.setdefault(int(g[0]), []).append((lid, _centres(c, np.asarray([c.position], dtype=float))[0]))
+        for g, members in groups.items():
+            n = len(members)
+            if g >= 0:
+                a, b = self.ring[g], self.ring[g + 1]
+                length = float(np.hypot(*(b - a)))
+                members.sort(key=lambda m: float(np.dot(m[1] - a, b - a)))
+                for lid, lo, hi in _zones(length, n, GAP_MARGIN_MM / MM_PER_UNIT, [m[0] for m in members]):
+                    self.targets[lid] = (g, lo, hi)
+            else:
+                v = self.ring[-1 - g]
+                start, span = self._outside_angle(-1 - g)
+                members.sort(key=lambda m: (np.arctan2(*(m[1] - v)[::-1]) - start) % (2 * np.pi))
+                for lid, lo, hi in _zones(span, n, np.radians(GAP_MARGIN_DEG), [m[0] for m in members]):
+                    self.targets[lid] = (g, start + lo, start + hi)
+
+    def _outside_angle(self, v: int) -> Tuple[float, float]:
+        '''
+        Parameters
+        ----------
+        v : int
+            boundary vertex index
+
+        Returns
+        -------
+        start, span : Tuple[float, float]
+            the angle range outside the diagram at the vertex, counterclockwise
+        '''
+        m = len(self.ring) - 1
+        p = self.ring[v]
+        a_prev = np.arctan2(*(self.ring[(v - 1) % m] - p)[::-1])
+        a_next = np.arctan2(*(self.ring[(v + 1) % m] - p)[::-1])
+        span = (a_prev - a_next) % (2 * np.pi)
+        mid = a_next + span / 2.0
+        probe = p + GAP_PROBE * np.array([np.cos(mid), np.sin(mid)])
+        if shapely.contains_xy(self.hull, *probe):
+            return a_prev, 2 * np.pi - span
+        return a_next, span
+
+    def gap_cost(self, candidate: Candidate, P: np.ndarray) -> np.ndarray:
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            overflow label
+        P : np.ndarray
+            (n, 2) drawing points
+
+        Returns
+        -------
+        cost : np.ndarray
+            `GAP_WEIGHT` · mm the label's centre lies outside its zone (measured
+            along the gap), `GAP_TIER` outside its gap (0 for labels without a
+            target)
+        '''
+        target = self.targets.get(candidate.label_id)
+        if target is None or not len(P):
+            return np.zeros(len(P))
+        g, lo, hi = target
+        gaps, _, _ = self.exits(candidate, P)
+        cost = np.full(len(P), GAP_TIER)
+        same = gaps == g
+        M = _centres(candidate, P[same])
+        if g >= 0:
+            a, b = self.ring[g], self.ring[g + 1]
+            u = (b - a) / np.hypot(*(b - a))
+            t = (M - a) @ u
+            dev = np.maximum(lo - t, 0.0) + np.maximum(t - hi, 0.0)
+        else:
+            v = self.ring[-1 - g]
+            w = M - v
+            ang = np.arctan2(w[:, 1], w[:, 0])
+            off = np.minimum((lo - ang) % (2 * np.pi), (ang - hi) % (2 * np.pi))
+            inside = ((ang - lo) % (2 * np.pi)) <= ((hi - lo) % (2 * np.pi)) + 1e-12
+            dev = np.where(inside, 0.0, np.hypot(*w.T) * np.sin(np.minimum(off, np.pi / 2)))
+        cost[same] = GAP_WEIGHT * dev * MM_PER_UNIT
+        return cost
 
     def spots(self, candidate: Candidate, radius_mm: float) -> Tuple[np.ndarray, np.ndarray]:
         '''
@@ -304,7 +539,7 @@ class _Context:
         if self.hull is not None:
             inside = shapely.contains_xy(self.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0)
             cost = cost + inside * self.cfg.overflow_inside_mm
-        return tier * TIER + cost
+        return tier * TIER + cost + self.gap_cost(candidate, P)
 
     def refine(self, candidate: Candidate, others: List[Candidate], radius_mm: float, step_mm: float) -> Tuple[float, float]:
         '''
@@ -342,6 +577,51 @@ class _Context:
         if keys[i] >= current:
             return float(p[0]), float(p[1])
         return float(P[i, 0]), float(P[i, 1])
+
+def _centres(candidate: Candidate, P: np.ndarray) -> np.ndarray:
+    '''
+    Parameters
+    ----------
+    candidate : Candidate
+        label
+    P : np.ndarray
+        (n, 2) drawing points
+
+    Returns
+    -------
+    centres : np.ndarray
+        (n, 2) centres of the letters' bounding box at the drawing points
+    '''
+    x0, y0, x1, y1 = candidate.shape.ink.bounds
+    return P + np.array([(x0 + x1) / 2.0, (y0 + y1) / 2.0])
+
+def _zones(length: float, n: int, margin: float, lids: List[int]) -> List[Tuple[int, float, float]]:
+    '''
+    Free zones of the n labels of one gap along it (a boundary segment, or the
+    outside angle at a boundary node): targets at i / (n + 1) of the length; label
+    i owns the slot between the midpoints to its neighbours' targets (the ends for
+    the first and last) and may cross anywhere in it at least `margin` from the
+    slot borders. A slot shorter than 2 · margin shrinks to its target.
+
+    Parameters
+    ----------
+    length : float
+        length of the gap (units or radians)
+    n : int
+        number of labels in it
+    margin : float
+        distance a crossing keeps from its slot borders
+    lids : List[int]
+        label ids in their order along the gap
+
+    Returns
+    -------
+    zones : List[Tuple[int, float, float]]
+        (label id, start, end) per label, measured along the gap
+    '''
+    z = [(i + 1) / (n + 1) * length for i in range(n)]
+    borders = [0.0] + [(z[i] + z[i + 1]) / 2.0 for i in range(n - 1)] + [length]
+    return [(lid, min(borders[i] + margin, z[i]), max(borders[i + 1] - margin, z[i])) for i, lid in enumerate(lids)]
 
 def _hull_segments(candidate: Candidate) -> np.ndarray:
     '''
@@ -521,7 +801,7 @@ def _with_binder(
         placed: Dict[int, Candidate],
         context: _Context,
         cfg: Config
-) -> Candidate:
+) -> Tuple[Candidate, bool]:
     '''
     Binder for a placed overflow label: straight if conflict-free (the dot may
     slide along its ring to points at most `ATTACH_SLACK_MM` farther), else a
@@ -552,10 +832,12 @@ def _with_binder(
     -------
     candidate : Candidate
         label with position and binder
+    acceptable : bool
+        False if the binder is the one with the fewest conflicts of an unacceptable set
     '''
     r = route(layout, lid, candidate, result, cfg, soft=True, attachment_slack=ATTACH_SLACK_MM / MM_PER_UNIT, allow_binder_crossings=False)
     if r is not None:
-        return candidate.moved(candidate.position, r[0])
+        return candidate.moved(candidate.position, r[0]), True
     P, keys = spots
     others = [c for o, c in placed.items() if o != lid]
     order = np.argsort(keys, kind='stable')
@@ -565,9 +847,9 @@ def _with_binder(
         r = route(layout, lid, c, result, cfg, soft=True, attachment_slack=ATTACH_SLACK_MM / MM_PER_UNIT, allow_binder_crossings=False)
         if r is not None:
             placed[lid] = c
-            return c.moved(c.position, r[0])
+            return c.moved(c.position, r[0]), True
     r = route(layout, lid, candidate, result, cfg, soft=True, attachment_slack=ATTACH_SLACK_MM / MM_PER_UNIT, any_binder=True, allow_binder_crossings=False)
-    return candidate.moved(candidate.position, r[0])
+    return candidate.moved(candidate.position, r[0]), False
 
 @lru_cache(maxsize=None)
 def _node_keep(shape: LabelShape, keep: float) -> BaseGeometry:
