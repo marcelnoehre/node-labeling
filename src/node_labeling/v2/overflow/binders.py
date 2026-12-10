@@ -20,10 +20,14 @@ OWN_EPS: float = 1e-6
 BEND_STEP: float = 7.5
 MIN_EDGE_ANGLE: float = 15.0
 CONTROL_FRACTION: float = 1.0 / 3.0
-MAX_ROUTE_TRIES: int = 30
+MAX_ROUTE_TRIES: int = 64
 DOT_RADIUS: float = np.sqrt(V2_BINDER_DOT_SIZE) / 2.0 * 25.4 / 72.0 / MM_PER_UNIT
 MARKER_RADIUS: float = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0 / MM_PER_UNIT
 ROUTE_ALTERNATIVES: int = 8
+ROOM_MM: float = 3.0
+ROOM_CURVE_MM: float = 0.75
+ROOM_LENGTH: float = 0.05
+ROOM_MAX_BEND: float = 22.5
 
 @dataclass
 class Layout:
@@ -568,7 +572,8 @@ def route(
     '''
     Best binder of an overflow label at its position (T8.2).
 
-    The shortest straight binder is used if it has no conflict. Otherwise the
+    The shortest straight binder is used if it has no conflict (then see
+    `_roomier`). Otherwise the
     options are tried cheapest first (by a lower bound of their cost): straight
     binders to `ROUTE_ALTERNATIVES` other dot ring points, one-bend curves (bend in
     steps of `BEND_STEP` up to `cfg.max_binder_bend`, both sides; symmetric and
@@ -608,7 +613,7 @@ def route(
     straight = attach(candidate)
     found = [(straight, conflicts(layout, lid, candidate, straight, overflow, soft, edges))]
     if found[0][1].free:
-        return found[0]
+        return _roomier(layout, lid, candidate, overflow, cfg, found[0], soft, edges, max_edge_crossings, allow_binder_crossings)
 
     near = [b for b in alternatives(candidate)[1:] if b.length <= straight.length + attachment_slack] if other_attachments else []
     options = [(b.length * cfg.w_binder, 0, i, lambda b=b: b) for i, b in enumerate(near[:ROUTE_ALTERNATIVES])]
@@ -638,9 +643,135 @@ def route(
             best_free = b
     usable = [item for item in found if item[1].acceptable(soft, max_edge_crossings)
               and (allow_binder_crossings or not item[1].binder_cross)]
-    if not usable and any_binder:
-        usable = found
-    return min(usable, key=key) if usable else None
+    if usable:
+        return _roomier(layout, lid, candidate, overflow, cfg, min(usable, key=key), soft, edges, max_edge_crossings, allow_binder_crossings)
+    return min(found, key=key) if any_binder else None
+
+def binder_room(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate]) -> float:
+    '''
+    Free space around a binder: its distance to the letters of the other labels
+    (at their nodes and placed overflow labels) and to the other node markers.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id of the binder's label
+    candidate : Candidate
+        the label at its position
+    binder : Binder
+        binder
+    overflow : Dict[int, Candidate]
+        overflow labels (those with a binder are placed)
+
+    Returns
+    -------
+    room : float
+        free space (mm)
+    '''
+    line = binder.line
+    inks = layout.ink_tree.geometries
+    d = float(shapely.distance(line, inks).min()) if len(inks) else np.inf
+    for o_lid, other in overflow.items():
+        if o_lid != lid and other.binder is not None:
+            d = min(d, line.distance(other.ink))
+    nodes = layout.obstacles.node_xy
+    nodes = nodes[np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) > OWN_EPS]
+    if len(nodes):
+        d = min(d, float(shapely.distance(line, shapely.points(nodes)).min()) - MARKER_RADIUS)
+    return d * MM_PER_UNIT
+
+def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate], shortest: float) -> float:
+    '''
+    Free space around a binder up to `ROOM_MM`, minus `ROOM_CURVE_MM` for a curve
+    and `ROOM_LENGTH` per mm it is longer than the shortest binder.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    candidate : Candidate
+        the label at its position
+    binder : Binder
+        binder
+    overflow : Dict[int, Candidate]
+        overflow labels
+    shortest : float
+        length of the shortest binder (units)
+
+    Returns
+    -------
+    score : float
+        larger is better (mm)
+    '''
+    room = min(binder_room(layout, lid, candidate, binder, overflow), ROOM_MM)
+    longer = max(binder.length - shortest, 0.0) * MM_PER_UNIT
+    return room - (0.0 if binder.straight else ROOM_CURVE_MM) - ROOM_LENGTH * longer
+
+def _roomier(
+        layout: Layout,
+        lid: int,
+        candidate: Candidate,
+        overflow: Dict[int, Candidate],
+        cfg: Config,
+        best: Tuple[Binder, 'Conflicts'],
+        soft: bool,
+        edges: Optional[List[Tuple[Hashable, Hashable]]],
+        max_edge_crossings: int,
+        allow_binder_crossings: bool
+) -> Tuple[Binder, 'Conflicts']:
+    '''
+    If the chosen binder passes another label or node closer than `ROOM_MM`, the
+    binder with the best `_room_score` among straight binders to every dot ring
+    point and gentle curves (one bend up to `ROOM_MAX_BEND`) that are acceptable
+    and have no more conflicts. The binder then runs in the middle between the
+    labels it passes (largest smallest distance) and attaches anywhere on the ring.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    candidate : Candidate
+        the label at its position
+    overflow : Dict[int, Candidate]
+        overflow labels
+    cfg : Config
+        configuration (curved binders)
+    best : Tuple[Binder, Conflicts]
+        chosen binder with its conflicts
+    soft, edges, max_edge_crossings, allow_binder_crossings
+        stage rules (see `route`)
+
+    Returns
+    -------
+    best : Tuple[Binder, Conflicts]
+        roomiest acceptable binder
+    '''
+    b0, c0 = best
+    if binder_room(layout, lid, candidate, b0, overflow) >= ROOM_MM:
+        return best
+    shortest = attach(candidate).length
+    score = _room_score(layout, lid, candidate, b0, overflow, shortest)
+    options = alternatives(candidate)[1:]
+    if cfg.curved_binders:
+        for b in np.arange(BEND_STEP, ROOM_MAX_BEND + 1e-9, BEND_STEP):
+            for side in (1, -1):
+                options += [curve(candidate, side * a1, side * b1) for a1, b1 in ((b, b), (b, b / 2), (b / 2, b))]
+    for b in options:
+        c = conflicts(layout, lid, candidate, b, overflow, soft, edges)
+        if not c.acceptable(soft, max_edge_crossings) or (not allow_binder_crossings and c.binder_cross):
+            continue
+        if (c.hard, c.crossings) > (c0.hard, c0.crossings):
+            continue
+        s = _room_score(layout, lid, candidate, b, overflow, shortest)
+        if s > score + 1e-9:
+            best, score = (b, c), s
+    return best
 
 def straighten(
         layout: Layout,
@@ -653,7 +784,8 @@ def straighten(
     Final pass (T8.4): a curved binder becomes straight if the straight binder has
     no more conflicts (hard, then crossings) in the final layout; otherwise the
     smallest bend that keeps the conflicts is used (S-curves become one bend
-    where possible).
+    where possible). A change is only made if it does not lower the binder's
+    `_room_score` (curves chosen for room stay).
 
     Parameters
     ----------
@@ -679,6 +811,8 @@ def straighten(
         soft = lid not in strict
         edges = edges_of(lid) if (edges_of and not soft) else None
         current = conflicts(layout, lid, c, c.binder, overflow, soft, edges)
+        shortest = attach(c).length
+        score = _room_score(layout, lid, c, c.binder, overflow, shortest)
         alpha, beta = curve_angles(c.binder)
         trials = [attach(c)]
         if c.binder.kind == 's':
@@ -686,7 +820,8 @@ def straighten(
         trials += [curve(c, alpha * f, beta * f) for f in (0.25, 0.5, 0.75)]
         for b in trials:
             new = conflicts(layout, lid, c, b, overflow, soft, edges)
-            if (new.hard, new.crossings) <= (current.hard, current.crossings) and new.acceptable(soft):
+            if (new.hard, new.crossings) <= (current.hard, current.crossings) and new.acceptable(soft) \
+                    and _room_score(layout, lid, c, b, overflow, shortest) >= score - 1e-9:
                 overflow[lid] = c.moved(c.position, b)
                 break
     return overflow

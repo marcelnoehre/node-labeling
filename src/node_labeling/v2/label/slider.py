@@ -12,6 +12,8 @@ from node_labeling.utils.constants import MM_PER_UNIT, SHAPE_TOLERANCE_MM
 from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.utils.intervals import IntervalSet
 
+HALF_PLANE_SHARE: float = 0.75
+
 @dataclass(frozen=True, eq=False)
 class Slider:
     '''
@@ -32,13 +34,15 @@ class Slider:
         outline arc, relative to the drawing point
     closed : bool
         whether the arc is the whole outline (general labels)
-    center_y : float
-        height of the label's center line, relative to the drawing point
+    split_y : float
+        height of the label's split line (`split_line`), relative to the
+        drawing point: an intent (extent) label keeps its node at or below
+        (above) it
     '''
     node: Tuple[float, float]
     arc: LineString
     closed: bool
-    center_y: float
+    split_y: float
 
     @classmethod
     def build(cls, node: Tuple[float, float], shape: LabelShape, label_type: LabelType, node_radius: float = 0.0) -> 'Slider':
@@ -59,10 +63,10 @@ class Slider:
         slider : Slider
             slider of the label around its node
         '''
-        center_y = center_line(shape)
+        split_y = split_line(shape, label_type)
         outline = shape.pad if node_radius <= 0 else _grow_outline(shape.pad, node_radius)
-        arc, closed = slider_arc(outline, label_type, center_y)
-        return cls(node=(float(node[0]), float(node[1])), arc=arc, closed=closed, center_y=center_y)
+        arc, closed = slider_arc(outline, label_type, split_y)
+        return cls(node=(float(node[0]), float(node[1])), arc=arc, closed=closed, split_y=split_y)
 
     @property
     def length(self) -> float:
@@ -190,7 +194,7 @@ def layer_slider(node: Tuple[float, float], shape: LabelShape, label_type: Label
     x0, _, x1, _ = shape.ink.bounds
     y = shape.last_baseline - gap if label_type == LabelType.INTENT else shape.first_baseline + gap
     arc = LineString([(x0 - reach, y), (x1 + reach, y)])
-    return Slider(node=(float(node[0]), float(node[1])), arc=arc, closed=False, center_y=center_line(shape))
+    return Slider(node=(float(node[0]), float(node[1])), arc=arc, closed=False, split_y=split_line(shape, label_type))
 
 def _grow_outline(pad: Polygon, r: float) -> Polygon:
     '''
@@ -209,35 +213,44 @@ def _grow_outline(pad: Polygon, r: float) -> Polygon:
     grown = pad.buffer(r).simplify(SHAPE_TOLERANCE_MM / MM_PER_UNIT)
     return Polygon(grown.exterior)
 
-def center_line(shape: LabelShape) -> float:
+def split_line(shape: LabelShape, label_type: LabelType) -> float:
     '''
-    Height of the label's center line: the middle of the vertical extent of its
-    letters (relative to the drawing point).
+    Height that separates the label's side of the node from the other side:
+    `HALF_PLANE_SHARE` of the letters' height lie above it (intent) or below it
+    (extent), so a label on the node's side reads as above (below) the node and
+    not as next to it (0.5: the center line). General labels: the center line.
 
     Parameters
     ----------
     shape : LabelShape
         label shape
+    label_type : LabelType
+        label type
 
     Returns
     -------
-    center_y : float
-        center line height
+    split_y : float
+        split line height, relative to the drawing point
     '''
     _, y0, _, y1 = shape.ink.bounds
+    rest = (1.0 - HALF_PLANE_SHARE) * (y1 - y0)
+    if label_type == LabelType.INTENT:
+        return y0 + rest
+    if label_type == LabelType.EXTENT:
+        return y1 - rest
     return (y0 + y1) / 2.0
 
-def slider_arc(pad: Polygon, label_type: LabelType, center_y: float) -> Tuple[LineString, bool]:
+def slider_arc(pad: Polygon, label_type: LabelType, split_y: float) -> Tuple[LineString, bool]:
     '''
     Part of the pad outline on which the node may lie.
 
     - general: the whole outline
-    - intent (label above the node): the part at or below the center line, i.e.
-      the lower outline plus the lower half of both sides, so the label center
-      never goes below the node
-    - extent (label below the node): the part at or above the center line
+    - intent (label above the node): the part at or below the split line
+      (`split_line`), i.e. the lower outline plus the lower part of both sides,
+      so most of the label stays above the node
+    - extent (label below the node): the part at or above the split line
 
-    Multi-row outlines can cross the center line more than twice (steps between
+    Multi-row outlines can cross the split line more than twice (steps between
     rows of different length). The arc runs between the outermost crossings,
     through the lowest (intent) or highest (extent) outline point.
 
@@ -247,8 +260,8 @@ def slider_arc(pad: Polygon, label_type: LabelType, center_y: float) -> Tuple[Li
         pad outline, relative to the drawing point
     label_type : LabelType
         label type
-    center_y : float
-        center line height
+    split_y : float
+        split line height
 
     Returns
     -------
@@ -264,11 +277,11 @@ def slider_arc(pad: Polygon, label_type: LabelType, center_y: float) -> Tuple[Li
     coords = np.asarray(ring.coords)
     seg_len = np.hypot(*np.diff(coords, axis=0).T)
     s = np.concatenate([[0.0], np.cumsum(seg_len)])
-    above = coords[:, 1] > center_y
+    above = coords[:, 1] > split_y
     crossings = []
     for i in np.flatnonzero(above[:-1] != above[1:]):
         (x0, y0), (x1, y1) = coords[i], coords[i + 1]
-        f = (center_y - y0) / (y1 - y0)
+        f = (split_y - y0) / (y1 - y0)
         crossings.append((x0 + f * (x1 - x0), s[i] + f * seg_len[i]))
     if len(crossings) < 2:
         return ring, True

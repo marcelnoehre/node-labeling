@@ -77,8 +77,12 @@ labels = label('path/to/graph.graphml', cfg=Config(top_k=200))
 | | `runtime` | Whether to display runtime information |
 | **Data** | `label_config` | Label configuration |
 | **Visualize** | `font_size` | Font size for labels |
-| | `k_rows` | Number of rows for layout |
-| | `max_row_chars` | Maximum characters per row |
+| | `k_rows` | Number of rows for layout (version 1, and version 2 with `label_aspect=None`) |
+| | `max_row_chars` | Maximum characters per row; labels this short stay in one row |
+| | `label_aspect` | Version 2: rows of balanced width (in mm, preferably broken between items), their number chosen so the label's width / height is closest to this value. `None` gives `k_rows` rows as in version 1 |
+| | `max_rows` | Most rows of a label with `label_aspect` (version 2) |
+| | `min_rows` | Fewest rows of a label longer than `max_row_chars` with `label_aspect` (version 2) |
+| | `row_variants` | A label that finds no position at its node, or no place with a binder, also tries its rows with up to this many rows fewer or more (with `label_aspect`; version 2, 0: never) |
 | | `padding_mm` | Label padding in mm (version 2). `None` scales 1.45 mm at 8 pt with the font size |
 | | `label_layers` | Labels above (below) nodes of one height share the baseline of their last (first) row; a label that does not fit there sits beside its node (version 2) |
 | | `node_association` | A label at its node keeps every other edge at least as far from its letters as its node; where that is impossible, both gaps are made as even as possible (version 2) |
@@ -115,6 +119,7 @@ labels = label('path/to/graph.graphml', cfg=Config(top_k=200))
 | **Overflow labels** | `overflow_radius_mm` | Search radius around the node for labels that do not fit at their node (version 2) |
 | | `w_overflow_balance` | Weight of crowding around an overflow label (less than 5 mm free space on a side, squared), so it keeps room to its neighbours and sits in the middle of tight gaps (version 2) |
 | | `overflow_inside_mm` | Cost of an overflow label position inside the diagram, in mm (version 2) |
+| | `fallback_moves` | A label that finds no free position with a binder may move up to this many of the overflow labels that block it most (they are placed again around it; version 2, 0: never) |
 
 ## License
 Shield: [![CC BY 4.0][cc-by-shield]][cc-by]

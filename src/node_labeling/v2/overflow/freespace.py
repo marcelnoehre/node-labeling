@@ -2,8 +2,9 @@ import warnings
 import numpy as np
 import shapely
 
+from collections import Counter
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
@@ -14,7 +15,7 @@ from node_labeling.utils.constants import DOT_CLEARANCE_MM, FOREIGN_NODE_MM, LIN
 from node_labeling.v2.filter.shape_rules import clearance_shape
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
-from node_labeling.v2.overflow.binders import DOT_RADIUS, MARKER_RADIUS, Layout, attach_many, route, straighten
+from node_labeling.v2.overflow.binders import DOT_RADIUS, MARKER_RADIUS, Conflicts, Layout, attach_many, conflicts, route, straighten
 from node_labeling.v2.utils.shapes import translate_many
 
 FREE_STEP_MM: float = 1.0
@@ -38,12 +39,20 @@ GAP_RETRIES: int = 3
 GAP_MARGIN_MM: float = 8.0
 GAP_MARGIN_DEG: float = 25.0
 GAP_PROBE: float = 1e-3
+BLOCKED_MM: float = 10.0
+BINDER_ROOM_MM: float = 3.0
+W_BINDER_ROOM: float = 1.0
 INSIDE: int = -(2 ** 30)
+FALLBACK_SCALES: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+FALLBACK_TRIES: int = 20
+FALLBACK_SPREAD: float = 3.0
+ROW_VARIANT_MM: float = 5.0
 
 def place_overflow(
         layout: Layout,
         overflow: Dict[int, Candidate],
-        cfg: Config
+        cfg: Config,
+        variants: Optional[Dict[int, List[Candidate]]] = None
 ) -> Tuple[Dict[int, Candidate], Dict[int, List[Tuple[Candidate, float]]]]:
     '''
     Place the labels without a position at their node in the free space around
@@ -61,14 +70,23 @@ def place_overflow(
     2. quality, from the position alone (Q9.0): the half plane first (attribute
        labels above their node, object labels below; the other half plane only if
        nothing is left in the own one), then cost = closeness to the node +
-       `cfg.w_overflow_balance` · crowding + `cfg.overflow_inside_mm` inside the
-       diagram (all in mm). Crowding = Σ over the four sides of
+       `cfg.w_overflow_balance` · crowding + `W_BINDER_ROOM` · binder crowding +
+       `cfg.overflow_inside_mm` inside the diagram (all in mm). Binder crowding =
+       (`BINDER_ROOM_MM` − free space around the straight binder)² /
+       `BINDER_ROOM_MM` (free space: to the letters of other labels and to other
+       node markers), so binders keep away from labels where there is room, but
+       labels are not pushed out further than that. Crowding = Σ over the four sides of
        (`BALANCE_CAP_MM` − free space)² / `BALANCE_CAP_MM` for sides with less
        free space (to edges, other letters, node markers): a label moves away
        from a neighbour that is too close and sits in the middle of a tight gap,
        but is not pulled away from its node into open space
     3. choice: every label takes its best position; where two choices collide, the
        label that would lose more by moving keeps its position (one per round).
+       Repair: if some label gets no acceptable binder (step 5), steps 3–5 run
+       again binder-aware: positions whose straight binder would run through a
+       label at its node cost `BLOCKED_MM` more, and choices also collide where
+       their straight binders cross or one runs through the other label. Kept if
+       fewer labels are left without an acceptable binder.
        Gaps: steps 3–5 run twice. The first run (keys as above) only decides
        where each label outside the diagram leaves it (its gap: the boundary segment its straight binder crosses, or
        the boundary node it starts from). The labels of one gap get evenly spaced
@@ -99,6 +117,24 @@ def place_overflow(
        and steps 3–5 run again for all labels (at most `MAX_ROUNDS`); labels still
        without binder then try their next best positions one by one (Q9.5,
        `MAX_POSITION_TRIES`). Final straighten pass.
+    6. fallback (T12.4): a label that got no position at all (all its best
+       positions taken by other overflow labels), or only a binder that is not
+       acceptable (step 5's last resort, e.g. through a label at its node), is
+       placed alone among the placed ones (`_fallback`): search radius and grid
+       step grow by `FALLBACK_SCALES`, so it may end farther from its node. A
+       label with a binder keeps it if the fallback finds nothing. If nothing fits,
+       up to `cfg.fallback_moves` of the placed overflow labels that block it
+       most are tried one at a time (`_move_blocker`): the blocker is taken
+       away, the label placed, then the blocker placed again around it (both
+       with `_fallback`); of the moves where both find a place, the one that
+       adds the least binder length is kept. Moves come after the plain
+       fallback of all labels (in id order), so they never push aside a label
+       that could be placed without one.
+       Row variants (T12.3, `variants`): the fallback places the label (not a
+       moved blocker) in its own row layout and in each variant
+       (`_fallback_rows`) and keeps the one with the shortest binder; a variant
+       must save `ROW_VARIANT_MM` of binder length (also when moves are
+       compared). Steps 1–5 use the own layout only.
 
     The dot room is part of a position (step 1): the dot at the attachment
     nearest to the node keeps `DOT_CLEARANCE_MM` from edges, node markers and
@@ -112,6 +148,8 @@ def place_overflow(
         labels without position (at their node, no binder)
     cfg : Config
         configuration
+    variants : Optional[Dict[int, List[Candidate]]]
+        other row layouts per label id (at their node, no binder) for step 6
 
     Returns
     -------
@@ -129,6 +167,14 @@ def place_overflow(
             P, key = context.spots(overflow[lid], 2 * cfg.overflow_radius_mm)
         spots[lid] = (P, key)
     result, chosen, forced = _place(layout, overflow, spots, context, cfg)
+    if forced:
+        context.aware = True
+        aware_spots = {lid: (P, key + BLOCKED_MM * context.blocked(overflow[lid], P)) for lid, (P, key) in spots.items()}
+        result2, chosen2, forced2 = _place(layout, overflow, aware_spots, context, cfg)
+        if len(chosen2) >= len(chosen) and len(forced2) < len(forced):
+            result, chosen, forced, spots = result2, chosen2, forced2, aware_spots
+        else:
+            context.aware = False
     first = {lid: result[lid] for lid in chosen if lid not in forced}
     context.set_targets(first)
     for _ in range(GAP_RETRIES):
@@ -144,8 +190,26 @@ def place_overflow(
             first.pop(lid, None)
         context.targets = {}
         context.set_targets(first)
+    rows = lambda lid: [overflow[lid]] + list((variants or {}).get(lid, []))
+    stuck = []
     for lid in lids:
-        if lid not in chosen:
+        if lid in chosen and _acceptable(conflicts(layout, lid, result[lid], result[lid].binder, result, soft=True)):
+            continue
+        rest = dict(result)
+        rest[lid] = overflow[lid]
+        found = _fallback_rows(layout, lid, rows(lid), rest, context, cfg)
+        if found is None:
+            stuck.append(lid)
+        else:
+            rest[lid] = found
+            result = rest
+    for lid in stuck:
+        rest = dict(result)
+        rest[lid] = overflow[lid]
+        moved = _move_blocker(layout, lid, overflow, rest, context, cfg, rows(lid)) if cfg.fallback_moves > 0 else None
+        if moved is not None:
+            result = moved
+        elif lid not in chosen:
             warnings.warn(f'Label {lid} ({overflow[lid].text!r}) could not be placed and is drawn at its node')
     result = straighten(layout, result, [], cfg)
 
@@ -192,7 +256,7 @@ def _place(
     dead = {lid: np.zeros(len(spots[lid][0]), dtype=bool) for lid in lids}
     for round_ in range(MAX_ROUNDS):
         alive = {lid: np.flatnonzero(~dead[lid]) for lid in lids}
-        sub = _choose(overflow, {lid: (spots[lid][0][alive[lid]], spots[lid][1][alive[lid]]) for lid in lids})
+        sub = _choose(overflow, {lid: (spots[lid][0][alive[lid]], spots[lid][1][alive[lid]]) for lid in lids}, context.aware)
         chosen = {lid: int(alive[lid][i]) for lid, i in sub.items()}
         order = sorted(chosen, key=lambda lid: spots[lid][1][chosen[lid]])
         placed: Dict[int, Candidate] = {lid: overflow[lid].moved(spots[lid][0][chosen[lid]]) for lid in order}
@@ -247,6 +311,72 @@ class _Context:
         if self.ring is not None:
             self.ring_t = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(self.ring, axis=0).T))])
         self.targets: Dict[int, Tuple[int, float, float]] = {}
+        self.aware = False
+
+    def room(self, candidate: Candidate, P: np.ndarray, others: Optional[List[Candidate]] = None) -> np.ndarray:
+        '''
+        Free space around the straight binder (node to the attachment nearest to
+        it) at each position: its distance to the letters of other labels and to
+        other node markers, at most `BINDER_ROOM_MM`.
+
+        Parameters
+        ----------
+        candidate : Candidate
+            overflow label
+        P : np.ndarray
+            (n, 2) drawing points
+        others : Optional[List[Candidate]]
+            placed overflow labels
+
+        Returns
+        -------
+        room : np.ndarray
+            free space per position (mm)
+        '''
+        n = len(P)
+        if not n:
+            return np.zeros(0)
+        cap = BINDER_ROOM_MM / MM_PER_UNIT
+        node = np.asarray(candidate.node_pos, dtype=float)
+        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P])], dtype=float)
+        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
+        d = np.full(n, cap)
+        i, j = self.layout.ink_tree.query(lines, predicate='dwithin', distance=cap)
+        if len(i):
+            np.minimum.at(d, i, shapely.distance(lines[i], self.layout.ink_tree.geometries[j]))
+        for other in others or []:
+            d = np.minimum(d, shapely.distance(lines, other.ink))
+        nodes = self.layout.obstacles.node_xy
+        nodes = nodes[np.hypot(*(nodes - node).T) > 1e-9]
+        if len(nodes):
+            d = np.minimum(d, shapely.distance(lines[:, None], shapely.points(nodes)[None, :]).min(axis=1) - self.marker)
+        return np.clip(d, 0.0, cap) * MM_PER_UNIT
+
+    def blocked(self, candidate: Candidate, P: np.ndarray) -> np.ndarray:
+        '''
+        Whether the straight binder (node to the attachment nearest to it) would
+        run through a label at its node (its solid body) at each position.
+
+        Parameters
+        ----------
+        candidate : Candidate
+            overflow label
+        P : np.ndarray
+            (n, 2) drawing points
+
+        Returns
+        -------
+        blocked : np.ndarray
+            per position
+        '''
+        out = np.zeros(len(P), dtype=bool)
+        if not len(P):
+            return out
+        node = np.asarray(candidate.node_pos, dtype=float)
+        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P])], dtype=float)
+        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
+        out[self.layout.body_tree.query(lines, predicate='intersects')[0]] = True
+        return out
 
     def exits(self, candidate: Candidate, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         '''
@@ -394,7 +524,7 @@ class _Context:
         cost[same] = GAP_WEIGHT * dev * MM_PER_UNIT
         return cost
 
-    def spots(self, candidate: Candidate, radius_mm: float) -> Tuple[np.ndarray, np.ndarray]:
+    def spots(self, candidate: Candidate, radius_mm: float, step_mm: float = FREE_STEP_MM) -> Tuple[np.ndarray, np.ndarray]:
         '''
         Parameters
         ----------
@@ -402,6 +532,8 @@ class _Context:
             overflow label (at its node)
         radius_mm : float
             search radius around the node
+        step_mm : float
+            grid step
 
         Returns
         -------
@@ -410,7 +542,7 @@ class _Context:
         keys : np.ndarray
             tier · `TIER` + cost per position
         '''
-        step = FREE_STEP_MM / MM_PER_UNIT
+        step = step_mm / MM_PER_UNIT
         r = radius_mm / MM_PER_UNIT
         node = np.asarray(candidate.node_pos)
         xs = np.arange(-r, r + 1e-9, step)
@@ -535,7 +667,10 @@ class _Context:
             free = _ray(Q[:, None, :] + origins[None], dirs, segs, nodes, self.marker)
             crowd = BALANCE_CAP_MM - np.stack([free[:, sides == k].min(axis=1) for k in range(4)], axis=1) * MM_PER_UNIT
             balance[s:s + RAY_CHUNK] = (np.clip(crowd, 0.0, None) ** 2).sum(axis=1) / BALANCE_CAP_MM
-        cost = close + self.cfg.w_overflow_balance * balance
+        room = self.room(candidate, P, others)
+        cost = close + self.cfg.w_overflow_balance * balance + W_BINDER_ROOM * (BINDER_ROOM_MM - room) ** 2 / BINDER_ROOM_MM
+        if self.aware:
+            cost = cost + BLOCKED_MM * self.blocked(candidate, P)
         if self.hull is not None:
             inside = shapely.contains_xy(self.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0)
             cost = cost + inside * self.cfg.overflow_inside_mm
@@ -714,10 +849,11 @@ def _ray(O: np.ndarray, D: np.ndarray, segs: np.ndarray, nodes: np.ndarray, mark
         free = np.minimum(free, np.where(hit, np.clip(t, 0.0, None), np.inf).min(axis=-1))
     return free
 
-def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, np.ndarray]]) -> Dict[int, int]:
+def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, np.ndarray]], aware: bool = False) -> Dict[int, int]:
     '''
     Choose one position per label. Every label points at its best position left;
-    if two of these collide (spacers overlap), the label that would lose most by
+    if two of these collide (spacers overlap; with `aware` also: their straight
+    binders cross, or one runs through the other label's body), the label that would lose most by
     taking its best position compatible with the others keeps its choice, and the
     positions of other labels colliding with it are removed. Repeated until the
     choices are compatible. Only the `TOP_SPOTS` best positions per label take part.
@@ -728,6 +864,8 @@ def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, n
         overflow labels
     spots : Dict[int, Tuple[np.ndarray, np.ndarray]]
         positions and keys per label
+    aware : bool
+        whether straight binders count for collisions
 
     Returns
     -------
@@ -743,6 +881,15 @@ def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, n
     owner = np.concatenate([np.full(len(top[lid]), i) for i, lid in enumerate(lids)])
     start = np.concatenate([[0], np.cumsum([len(top[lid]) for lid in lids])])
     keys = np.concatenate([spots[lid][1][top[lid]] for lid in lids])
+    lines, bodies = [], []
+    for lid in lids if aware else []:
+        c, P = overflow[lid], spots[lid][0][top[lid]]
+        E = np.array([b.end for b in attach_many([c.moved(p) for p in P])], dtype=float).reshape(-1, 2)
+        lines.append(shapely.linestrings(np.stack([np.broadcast_to(np.asarray(c.node_pos, dtype=float), E.shape), E], axis=1)))
+        bodies.append(translate_many(c.shape.body, P))
+    if aware:
+        lines, bodies = np.concatenate(lines), np.concatenate(bodies)
+        line_tree, body_tree = STRtree(lines), STRtree(bodies)
     a_parts, b_parts = [], []
     for i in range(len(lids)):
         others = np.flatnonzero(owner != i)
@@ -751,6 +898,12 @@ def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, n
         q, t = STRtree(spacers[others]).query(per_label[i], predicate='intersects')
         a_parts.append(q + start[i])
         b_parts.append(others[t])
+        own = np.arange(start[i], start[i + 1])
+        for tree, predicate in ((line_tree, 'crosses'), (body_tree, 'intersects')) if aware else ():
+            q, t = tree.query(lines[own], predicate=predicate)
+            keep = owner[t] != i
+            a_parts += [own[q[keep]], t[keep]]
+            b_parts += [t[keep], own[q[keep]]]
     a = np.concatenate(a_parts) if a_parts else np.empty(0, dtype=int)
     b = np.concatenate(b_parts) if b_parts else np.empty(0, dtype=int)
     order = np.argsort(a, kind='stable')
@@ -791,6 +944,282 @@ def _choose(overflow: Dict[int, Candidate], spots: Dict[int, Tuple[np.ndarray, n
         alive[np.arange(start[i], start[i + 1])] = False
         alive[nbrs(picks[i])] = False
     return {lids[i]: int(top[lids[i]][g - start[i]]) for i, g in fixed.items()}
+
+def _fallback(
+        layout: Layout,
+        lid: int,
+        candidate: Candidate,
+        result: Dict[int, Candidate],
+        context: '_Context',
+        cfg: Config
+) -> Optional[Candidate]:
+    '''
+    Place a label that got no position in `_place` among the placed overflow
+    labels (T12.4). For each scale of `FALLBACK_SCALES`, the positions within
+    scale · `cfg.overflow_radius_mm` on a scale · `FREE_STEP_MM` grid that keep
+    the rules of step 1 and the label distance to the placed overflow labels,
+    and whose letters (body) stay off their binders, are tried best key first:
+    at most `FALLBACK_TRIES` positions, each at least `FALLBACK_SPREAD` grid
+    steps from the ones tried before; the first with an acceptable binder (soft
+    rules, no binder crossings) is taken.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    candidate : Candidate
+        overflow label (at its node, no binder)
+    result : Dict[int, Candidate]
+        overflow labels; those with a binder are placed
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+
+    Returns
+    -------
+    candidate : Optional[Candidate]
+        label with position and binder, None if nothing fits
+    '''
+    placed = [c for o, c in result.items() if o != lid and c.binder is not None]
+    lines = [c.binder.line for c in placed]
+    for scale in FALLBACK_SCALES:
+        P, _ = context.spots(candidate, scale * cfg.overflow_radius_mm, scale * FREE_STEP_MM)
+        P = P[context.feasible(candidate, P, placed)]
+        if len(P) and lines:
+            hits = STRtree(lines).query(translate_many(candidate.shape.body, P), predicate='intersects')
+            P = np.delete(P, np.unique(hits[0]), axis=0)
+        if not len(P):
+            continue
+        P = P[np.argsort(context.keys(candidate, P, placed), kind='stable')]
+        for p in _spread(P, FALLBACK_SPREAD * scale * FREE_STEP_MM / MM_PER_UNIT, FALLBACK_TRIES):
+            c = candidate.moved(p)
+            r = route(layout, lid, c, result, cfg, soft=True, attachment_slack=ATTACH_SLACK_MM / MM_PER_UNIT,
+                      allow_binder_crossings=False)
+            if r is not None:
+                return c.moved(c.position, r[0])
+    return None
+
+def _fallback_rows(
+        layout: Layout,
+        lid: int,
+        rows: List[Candidate],
+        result: Dict[int, Candidate],
+        context: '_Context',
+        cfg: Config
+) -> Optional[Candidate]:
+    '''
+    `_fallback` for each row layout of a label (T12.3): the one with the least
+    `_row_cost` (binder length, `ROW_VARIANT_MM` more for a variant).
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    rows : List[Candidate]
+        the label in its own row layout, then its variants (at its node, no binder)
+    result : Dict[int, Candidate]
+        overflow labels; those with a binder are placed
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+
+    Returns
+    -------
+    candidate : Optional[Candidate]
+        label with position and binder, None if no layout fits
+    '''
+    best: Optional[Tuple[float, Candidate]] = None
+    for i, candidate in enumerate(rows):
+        found = _fallback(layout, lid, candidate, result, context, cfg)
+        if found is not None and (best is None or _row_cost(found, i > 0) < best[0]):
+            best = (_row_cost(found, i > 0), found)
+    return None if best is None else best[1]
+
+def _row_cost(candidate: Candidate, variant: bool) -> float:
+    '''
+    Parameters
+    ----------
+    candidate : Candidate
+        placed overflow label
+    variant : bool
+        whether it is set in a row variant
+
+    Returns
+    -------
+    cost : float
+        binder length, plus `ROW_VARIANT_MM` for a variant (units)
+    '''
+    return candidate.binder.length + (ROW_VARIANT_MM / MM_PER_UNIT if variant else 0.0)
+
+def _spread(P: np.ndarray, spread: float, limit: int) -> Iterator[np.ndarray]:
+    '''
+    The first positions of `P` (in order) that lie at least `spread` from every
+    position yielded before, at most `limit` of them.
+
+    Parameters
+    ----------
+    P : np.ndarray
+        (n, 2) positions, best first
+    spread : float
+        least distance between yielded positions
+    limit : int
+        most positions
+
+    Returns
+    -------
+    positions : Iterator[np.ndarray]
+        the chosen positions, lazily
+    '''
+    taken: List[np.ndarray] = []
+    for p in P:
+        if len(taken) >= limit:
+            return
+        if any(np.hypot(*(p - q)) < spread for q in taken):
+            continue
+        taken.append(p)
+        yield p
+
+def _acceptable(c: Conflicts) -> bool:
+    '''
+    Parameters
+    ----------
+    c : Conflicts
+        conflicts of a binder
+
+    Returns
+    -------
+    acceptable : bool
+        whether the fallback accepts the binder (soft rules, no binder crossings)
+    '''
+    return c.acceptable(True) and not c.binder_cross
+
+def _blockers(
+        layout: Layout,
+        lid: int,
+        candidate: Candidate,
+        result: Dict[int, Candidate],
+        context: '_Context',
+        cfg: Config
+) -> List[int]:
+    '''
+    Placed overflow labels that keep a label from its fallback spots, most
+    blocking first. The spots are those `_fallback` would look at if no overflow
+    label were placed (per scale of `FALLBACK_SCALES` the `FALLBACK_TRIES` best
+    keys, `FALLBACK_SPREAD` grid steps apart) that then get an acceptable binder.
+    A placed overflow label blocks such a spot if the label distance to it is
+    not kept or that binder is not acceptable with it alone (letters, binder or
+    dot in the way). Ranked by the spots it blocks alone, then by all spots it
+    blocks.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    candidate : Candidate
+        overflow label (at its node, no binder)
+    result : Dict[int, Candidate]
+        overflow labels; those with a binder are placed
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+
+    Returns
+    -------
+    blockers : List[int]
+        label ids of the blocking overflow labels, most blocking first
+    '''
+    placed = {o: c for o, c in result.items() if o != lid and c.binder is not None}
+    if not placed:
+        return []
+    spacers = {o: shapely.affinity.translate(c.shape.spacer, *c.position) for o, c in placed.items()}
+    alone, total = Counter(), Counter()
+    for scale in FALLBACK_SCALES:
+        P, _ = context.spots(candidate, scale * cfg.overflow_radius_mm, scale * FREE_STEP_MM)
+        P = P[context.feasible(candidate, P)]
+        if not len(P):
+            continue
+        P = P[np.argsort(context.keys(candidate, P), kind='stable')]
+        for p in _spread(P, FALLBACK_SPREAD * scale * FREE_STEP_MM / MM_PER_UNIT, FALLBACK_TRIES):
+            c = candidate.moved(p)
+            r = route(layout, lid, c, {}, cfg, soft=True, attachment_slack=ATTACH_SLACK_MM / MM_PER_UNIT,
+                      allow_binder_crossings=False)
+            if r is None:
+                continue
+            spacer = shapely.affinity.translate(c.shape.spacer, *p)
+            who = [o for o, other in placed.items()
+                   if spacer.intersects(spacers[o]) or not _acceptable(conflicts(layout, lid, c, r[0], {o: other}, soft=True))]
+            total.update(who)
+            if len(who) == 1:
+                alone[who[0]] += 1
+    return sorted(total, key=lambda o: (-alone[o], -total[o], o))
+
+def _move_blocker(
+        layout: Layout,
+        lid: int,
+        overflow: Dict[int, Candidate],
+        result: Dict[int, Candidate],
+        context: '_Context',
+        cfg: Config,
+        rows: Optional[List[Candidate]] = None
+) -> Optional[Dict[int, Candidate]]:
+    '''
+    Fallback for a label that `_fallback` cannot place: one of the
+    `cfg.fallback_moves` most blocking overflow labels (`_blockers`) is taken
+    away, the label is placed with `_fallback_rows`, then the blocker is placed
+    again with `_fallback` around it (in the row layout it has). Of the
+    blockers for which both find a place, the one whose move adds the least
+    binder length (the label's `_row_cost` plus the blocker's new binder minus
+    its old one) is moved.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    overflow : Dict[int, Candidate]
+        overflow labels at their nodes (no binder)
+    result : Dict[int, Candidate]
+        overflow labels; those with a binder are placed
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+    rows : Optional[List[Candidate]]
+        the label's row layouts (`_fallback_rows`), None: its own only
+
+    Returns
+    -------
+    result : Optional[Dict[int, Candidate]]
+        new overflow labels (the label placed, the blocker moved), None if no move works
+    '''
+    rows = rows or [overflow[lid]]
+    best: Optional[Tuple[float, Dict[int, Candidate]]] = None
+    for other in _blockers(layout, lid, overflow[lid], result, context, cfg)[:cfg.fallback_moves]:
+        trial = dict(result)
+        home = result[other].moved(overflow[other].position)
+        trial[other] = home
+        found = _fallback_rows(layout, lid, rows, trial, context, cfg)
+        if found is None:
+            continue
+        trial[lid] = found
+        moved = _fallback(layout, other, home, trial, context, cfg)
+        if moved is None:
+            continue
+        trial[other] = moved
+        added = _row_cost(found, found.text != rows[0].text) + moved.binder.length - result[other].binder.length
+        if best is None or added < best[0]:
+            best = (added, trial)
+    return None if best is None else best[1]
 
 def _with_binder(
         layout: Layout,

@@ -20,6 +20,10 @@ class Config:
     font_size: str = r'\footnotesize'
     k_rows: int = 2
     max_row_chars: int = 10
+    label_aspect: Optional[float] = 4.0 # rows chosen so width / height is closest to this (version 2; None: k_rows)
+    max_rows: int = 6                   # most rows of a label with label_aspect (version 2)
+    min_rows: int = 2                   # fewest rows of a label over max_row_chars with label_aspect (version 2)
+    row_variants: int = 1               # labels without position try up to this many rows fewer / more (version 2; 0: off)
     padding_mm: Optional[float] = None
     label_layers: bool = True           # labels above / below nodes of one height share a baseline (version 2)
     node_association: bool = True       # labels at their node keep other edges at least as far as their node (version 2)
@@ -64,3 +68,4 @@ class Config:
     overflow_radius_mm: float = 40.0    # search radius around the node
     w_overflow_balance: float = 2.0     # weight of crowding (less than 5 mm free space on a side)
     overflow_inside_mm: float = 2.0     # cost of a position inside the diagram (mm)
+    fallback_moves: int = 3             # most blocking overflow labels moved for a label without position (0: none)

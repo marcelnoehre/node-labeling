@@ -1,7 +1,7 @@
 import time
 
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from node_labeling.utils.config import Config
 from node_labeling.v2.utils.visualize import plot_graph
@@ -10,7 +10,7 @@ from node_labeling.utils.graph_lattice import GraphLattice
 from node_labeling.topology.planarize import *
 from node_labeling.topology.faces import *
 from node_labeling.v2.filter.shape_rules import build_obstacles
-from node_labeling.v2.label.sliding import collect_labels, prepare_labels, place_labels
+from node_labeling.v2.label.sliding import SlidingLabel, collect_labels, prepare_labels, place_labels, row_variants
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.overflow.binders import Layout
 from node_labeling.v2.overflow.freespace import place_overflow
@@ -106,15 +106,20 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
 
     # continuous placement on the sliders
     start_time = time.perf_counter()
-    placed = place_labels(sliding_labels, obstacles, cfg.node_association)
+    variants: Dict[int, List[SlidingLabel]] = {}
+    def more_rows(ids):
+        # row variants (T12.3) of the labels left without position, kept for the overflow fallback
+        variants.update(row_variants(G, lattice, sliding_labels, ids, obstacles, cfg))
+        return [V for lid in ids for V in variants[lid]]
+    use_variants = cfg.label_aspect is not None and cfg.row_variants > 0
+    placed = place_labels(sliding_labels, obstacles, cfg.node_association, more_rows if use_variants else None)
     direct = {lid: candidate for lid, candidate in placed.items() if candidate is not None}
-    overflow = {
-        L.label_id: Candidate(
-            label_id=L.label_id, node_id=L.node_id, node_pos=L.slider.node, label_type=L.label_type,
-            text=L.text, shape=L.shape, position=L.slider.node, overflow=True
-        )
-        for L in sliding_labels if placed[L.label_id] is None
-    }
+    at_node = lambda L: Candidate(
+        label_id=L.label_id, node_id=L.node_id, node_pos=L.slider.node, label_type=L.label_type,
+        text=L.text, shape=L.shape, position=L.slider.node, overflow=True
+    )
+    overflow = {L.label_id: at_node(L) for L in sliding_labels if placed[L.label_id] is None}
+    overflow_rows = {lid: [at_node(V) for V in variants.get(lid, [])] for lid in overflow}
     layout = Layout.build(G, obstacles, list(direct.values()), bounded_faces, alpha_shape)
     placement_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
@@ -149,7 +154,7 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
         )
 
     start_time = time.perf_counter()
-    overflow, spots = place_overflow(layout, overflow, cfg)
+    overflow, spots = place_overflow(layout, overflow, cfg, overflow_rows)
     overflow_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
         print(f"\033[1;36m[RUNTIME]\033[0m Overflow placement: \033[1;32m{overflow_duration:.2f} ms\033[0m")

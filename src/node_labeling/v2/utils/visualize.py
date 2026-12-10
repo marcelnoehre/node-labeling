@@ -203,7 +203,7 @@ def _draw_slider(ax: Axes, label: SlidingLabel):
 
         def arc(a: float, b: float, **kw):
             t = np.linspace(a, b, max(2, int((b - a) / 0.005)))
-            P = slider.positions(t) + [0.0, slider.center_y]
+            P = slider.positions(t) + [0.0, slider.split_y]
             ax.plot(*P.T, solid_capstyle='butt', clip_on=False, **kw)
 
         arc(0.0, slider.length, color=color, linewidth=0.5, linestyle=style, zorder=3)
@@ -279,7 +279,7 @@ def plot_graph(
     drawn = list(label_candidates.values()) + list(overflow_candidates.values())
     min_x, min_y, max_x, max_y = _content_bounds(G, drawn, dev)
     grid_pts = np.array([c.position for cands in grid_candidates.values() for c, _ in cands]).reshape(-1, 2)
-    slider_pts = np.vstack([L.slider.positions(np.linspace(0, L.slider.length, 50)) + [0, L.slider.center_y]
+    slider_pts = np.vstack([L.slider.positions(np.linspace(0, L.slider.length, 50)) + [0, L.slider.split_y]
                             for L in sliders]) if sliders else np.empty((0, 2))
     extra = np.vstack([grid_pts, slider_pts])
     if len(extra):

@@ -90,8 +90,9 @@ class LabelRules:
     Hard constraints of one label, evaluated at many slider positions at once.
     The v1 filters on shapes instead of boxes:
 
-    - half plane: intent labels keep their center line at or above the node,
-      extent labels at or below (general: no restriction)
+    - half plane: intent labels keep their split line (`slider.split_line`:
+      `HALF_PLANE_SHARE` of the letters above it) at or above the node, extent
+      labels at or below (general: no restriction)
     - outer node (node within `OUTER_NODE_DIST` of the alpha shape boundary):
       the ink stays outside the alpha shape
     - nodes: no other node inside the exp shape
@@ -206,11 +207,11 @@ class LabelRules:
         return self.shape.padding * away / scale[:, None]
 
     def _half_plane(self, positions: np.ndarray) -> np.ndarray:
-        center = positions[:, 1] + self.slider.center_y
+        split = positions[:, 1] + self.slider.split_y
         if self.label_type == LabelType.INTENT:
-            return center >= self.node[1] - 1e-9
+            return split >= self.node[1] - 1e-9
         if self.label_type == LabelType.EXTENT:
-            return center <= self.node[1] + 1e-9
+            return split <= self.node[1] + 1e-9
         return np.ones(len(positions), dtype=bool)
 
     def _edge_hits(self, positions: np.ndarray) -> np.ndarray:
