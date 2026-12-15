@@ -39,7 +39,8 @@ class Obstacles:
     hull : Optional[Polygon]
         polygon of the alpha shape (prepared), None if degenerate
     neighbors : Dict[Hashable, np.ndarray]
-        positions of the lattice neighbors (parents and children) of every node
+        positions of the lattice neighbors (parents and children, or the adjacent
+        nodes of an undirected graph) of every node
     '''
     edges: np.ndarray
     edge_ends: List[Tuple[Hashable, Hashable]]
@@ -80,7 +81,7 @@ def build_obstacles(G: nx.Graph, lattice: GraphLattice, alpha_shape: List[int]) 
             shapely.prepare(hull)
 
     neighbors = {
-        n: np.array([G.nodes[m]['pos'] for m in [*lattice.children(n), *lattice.parents(n)]], dtype=float).reshape(-1, 2)
+        n: np.array([G.nodes[m]['pos'] for m in lattice.neighbors(n)], dtype=float).reshape(-1, 2)
         for n in node_ids
     }
     return Obstacles(edges, edge_ends, STRtree(edges), node_ids, node_xy, hull, neighbors)

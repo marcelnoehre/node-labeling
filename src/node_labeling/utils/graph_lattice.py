@@ -60,6 +60,22 @@ class GraphLattice:
         '''
         return list(self._G.predecessors(nid))
 
+    def neighbors(self, nid: int) -> List[int]:
+        '''
+        Parameters
+        ----------
+        nid : int
+            Node id.
+
+        Returns
+        -------
+        neighbors : List[int]
+            Children, then parents; the adjacent nodes if the graph is undirected.
+        '''
+        if self._G.is_directed():
+            return self.children(nid) + self.parents(nid)
+        return list(self._G.neighbors(nid))
+
     def general(self, nid: int) -> str:
         '''
         Parameters
