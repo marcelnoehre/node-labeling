@@ -15,7 +15,10 @@ from node_labeling.utils.constants import DOT_CLEARANCE_MM, FOREIGN_NODE_MM, LIN
 from node_labeling.v2.filter.shape_rules import clearance_shape
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
-from node_labeling.v2.overflow.binders import DOT_RADIUS, MARKER_RADIUS, Conflicts, Layout, attach_many, conflicts, route, straighten
+from node_labeling.v2.overflow.binders import (
+    DOT_RADIUS, MARKER_RADIUS, ROOM_CROSS_DEG, Conflicts, Layout, attach_many, conflicts, route, straighten
+)
+from node_labeling.v2.overflow.paths import place_routed
 from node_labeling.v2.utils.shapes import translate_many
 
 FREE_STEP_MM: float = 1.0
@@ -47,6 +50,8 @@ FALLBACK_SCALES: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
 FALLBACK_TRIES: int = 20
 FALLBACK_SPREAD: float = 3.0
 ROW_VARIANT_MM: float = 5.0
+HALF_PLANE_RADIUS: float = 2.0
+POSITION_EDGE_ROOM: bool = True
 
 def place_overflow(
         layout: Layout,
@@ -59,7 +64,10 @@ def place_overflow(
     their node (T9), then draw their binders.
 
     1. positions: drawing points on a `FREE_STEP_MM` grid within
-       `cfg.overflow_radius_mm` of the node (doubled once if nothing fits),
+       `cfg.overflow_radius_mm` of the node (doubled once if nothing fits; an
+       attribute / object label with no position in its own half plane searches
+       `HALF_PLANE_RADIUS` times as far and takes these positions if that finds
+       one there),
        inside or outside the diagram, with the rules of the labels at their
        nodes, except that the solid label (gaps between letters closed) keeps
        `OVERFLOW_EDGE_CLEARANCE_MM` from edges (no node is next to it, so it
@@ -68,8 +76,9 @@ def place_overflow(
        other nodes at least `FOREIGN_NODE_MM` from the letters (Q9.6), so the
        label is not read as theirs
     2. quality, from the position alone (Q9.0): the half plane first (attribute
-       labels above their node, object labels below; the other half plane only if
-       nothing is left in the own one), then cost = closeness to the node +
+       labels above their node, object labels below; unless `cfg.marker_half_plane`
+       is 'off', above the top / below the bottom of the node marker; the other half plane
+       only if nothing is left in the own one), then cost = closeness to the node +
        `cfg.w_overflow_balance` · crowding + `W_BINDER_ROOM` · binder crowding +
        `cfg.overflow_inside_mm` inside the diagram (all in mm). Binder crowding =
        (`BINDER_ROOM_MM` − free space around the straight binder)² /
@@ -135,6 +144,10 @@ def place_overflow(
        (`_fallback_rows`) and keeps the one with the shortest binder; a variant
        must save `ROW_VARIANT_MM` of binder length (also when moves are
        compared). Steps 1–5 use the own layout only.
+       Routed binders (T14, `cfg.routed_binders`): a label for which neither
+       the fallback nor a move finds an acceptable binder gets a binder found
+       by path finding through the diagram (`paths.place_routed`); only if
+       that fails too: "could not be placed".
 
     The dot room is part of a position (step 1): the dot at the attachment
     nearest to the node keeps `DOT_CLEARANCE_MM` from edges, node markers and
@@ -165,6 +178,10 @@ def place_overflow(
         P, key = context.spots(overflow[lid], cfg.overflow_radius_mm)
         if not len(P):
             P, key = context.spots(overflow[lid], 2 * cfg.overflow_radius_mm)
+        elif HALF_PLANE_RADIUS > 1.0 and overflow[lid].label_type != LabelType.GENERAL and not (key < TIER).any():
+            P2, key2 = context.spots(overflow[lid], HALF_PLANE_RADIUS * cfg.overflow_radius_mm)
+            if (key2 < TIER).any():
+                P, key = P2, key2
         spots[lid] = (P, key)
     result, chosen, forced = _place(layout, overflow, spots, context, cfg)
     if forced:
@@ -207,8 +224,13 @@ def place_overflow(
         rest = dict(result)
         rest[lid] = overflow[lid]
         moved = _move_blocker(layout, lid, overflow, rest, context, cfg, rows(lid)) if cfg.fallback_moves > 0 else None
+        routed = place_routed(layout, lid, rows(lid), rest, context, cfg, _row_cost) \
+            if moved is None and cfg.routed_binders else None
         if moved is not None:
             result = moved
+        elif routed is not None:
+            rest[lid] = routed
+            result = rest
         elif lid not in chosen:
             warnings.warn(f'Label {lid} ({overflow[lid].text!r}) could not be placed and is drawn at its node')
     result = straighten(layout, result, [], cfg)
@@ -316,8 +338,9 @@ class _Context:
     def room(self, candidate: Candidate, P: np.ndarray, others: Optional[List[Candidate]] = None) -> np.ndarray:
         '''
         Free space around the straight binder (node to the attachment nearest to
-        it) at each position: its distance to the letters of other labels and to
-        other node markers, at most `BINDER_ROOM_MM`.
+        it) at each position: its distance to the letters of other labels, to
+        other node markers and (`POSITION_EDGE_ROOM`) to edges (`_edge_room`), at
+        most `BINDER_ROOM_MM`.
 
         Parameters
         ----------
@@ -350,12 +373,45 @@ class _Context:
         nodes = nodes[np.hypot(*(nodes - node).T) > 1e-9]
         if len(nodes):
             d = np.minimum(d, shapely.distance(lines[:, None], shapely.points(nodes)[None, :]).min(axis=1) - self.marker)
+        if POSITION_EDGE_ROOM:
+            d = np.minimum(d, self._edge_room(candidate, lines, E - node, cap))
         return np.clip(d, 0.0, cap) * MM_PER_UNIT
+
+    def _edge_room(self, candidate: Candidate, lines: np.ndarray, dirs: np.ndarray, cap: float) -> np.ndarray:
+        '''
+        Free space of straight binders towards the edges that do not end at the
+        label's node: the distance to an edge the binder does not cross; a crossed
+        edge counts as `cap` scaled down by the crossing angle below
+        `ROOM_CROSS_DEG` (as `binders.binder_room` with edges).
+        '''
+        d = np.full(len(lines), cap)
+        obst = self.layout.obstacles
+        i, j = obst.edge_tree.query(lines, predicate='dwithin', distance=cap)
+        if not len(i):
+            return d
+        other = np.array([candidate.node_id not in obst.edge_ends[e] for e in j], dtype=bool)
+        i, j = i[other], j[other]
+        if not len(i):
+            return d
+        edges = obst.edges[j]
+        cross = shapely.intersects(lines[i], edges)
+        far = ~cross
+        if far.any():
+            np.minimum.at(d, i[far], shapely.distance(lines[i[far]], edges[far]))
+        if cross.any():
+            a = shapely.get_coordinates(edges[cross]).reshape(-1, 2, 2)
+            u = a[:, 1] - a[:, 0]
+            v = dirs[i[cross]]
+            cos = np.abs((u * v).sum(axis=1)) / np.maximum(np.hypot(*u.T) * np.hypot(*v.T), 1e-12)
+            angle = np.degrees(np.arccos(np.clip(cos, 0.0, 1.0)))
+            np.minimum.at(d, i[cross], cap * np.minimum(1.0, angle / ROOM_CROSS_DEG))
+        return d
 
     def blocked(self, candidate: Candidate, P: np.ndarray) -> np.ndarray:
         '''
         Whether the straight binder (node to the attachment nearest to it) would
-        run through a label at its node (its solid body) at each position.
+        run through a label at its node (its solid body) or between such a label
+        and its node (`binders.node_gap`) at each position.
 
         Parameters
         ----------
@@ -376,6 +432,7 @@ class _Context:
         E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P])], dtype=float)
         lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
         out[self.layout.body_tree.query(lines, predicate='intersects')[0]] = True
+        out[self.layout.gap_tree.query(lines, predicate='intersects')[0]] = True
         return out
 
     def exits(self, candidate: Candidate, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -652,10 +709,11 @@ class _Context:
         node = np.asarray(candidate.node_pos)
         x0, y0, x1, y1 = shape.ink.bounds
         tier = np.zeros(len(P))
+        off = self.marker if self.cfg.marker_half_plane != 'off' else 0.0
         if candidate.label_type == LabelType.INTENT:
-            tier = (P[:, 1] + y0 < node[1] - 1e-9).astype(float)
+            tier = (P[:, 1] + y0 < node[1] + off - 1e-9).astype(float)
         elif candidate.label_type == LabelType.EXTENT:
-            tier = (P[:, 1] + y1 > node[1] + 1e-9).astype(float)
+            tier = (P[:, 1] + y1 > node[1] - off + 1e-9).astype(float)
         close = shapely.distance(shape.ink, shapely.points(node - P)) * MM_PER_UNIT
         segs = np.concatenate([self.segs] + [_hull_segments(o) for o in others or []])
         nodes = self.layout.obstacles.node_xy

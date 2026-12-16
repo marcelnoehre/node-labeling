@@ -101,6 +101,9 @@ class LabelRules:
       rows closed) than the edge clearance, so no edge passes between letters
     - neighbors: the edges to the lattice neighbors stay out of the pad (soft:
       dropped by the caller if it would remove every position)
+    - separation (`separation`): no edge that does not end at the node crosses
+      the shortest line from the node to the letters, so no edge runs between the
+      label and its node (such a label needs a binder)
 
     Parameters
     ----------
@@ -116,9 +119,11 @@ class LabelRules:
         slider of the label
     edge_clearance : float
         minimal distance between the solid label and edges (normalized units)
+    separation : bool
+        whether to apply the separation rule
     '''
     def __init__(self, obstacles: Obstacles, node_id: Hashable, shape: LabelShape, label_type: LabelType,
-                 slider: Slider, edge_clearance: float):
+                 slider: Slider, edge_clearance: float, separation: bool = False):
         self.obstacles = obstacles
         self.node_id = node_id
         self.node = np.asarray(slider.node)
@@ -126,6 +131,7 @@ class LabelRules:
         self.label_type = label_type
         self.slider = slider
         self.ink_clear = clearance_shape(shape, edge_clearance)
+        self.separation = separation
         hull = obstacles.hull
         self.outer = hull is not None and Point(slider.node).distance(hull.boundary) <= OUTER_NODE_DIST
         others = np.array([n != node_id for n in obstacles.node_ids], dtype=bool)
@@ -151,12 +157,16 @@ class LabelRules:
         Returns
         -------
         ok : np.ndarray
-            whether each position passes the half plane, outer node, node and edge rules
+            whether each position passes the half plane, outer node, node, edge and separation rules
         '''
         ok = self._half_plane(positions)
         idx = np.flatnonzero(ok)
         if len(idx):
             ok[idx] = ~self._edge_hits(positions[idx])
+        if self.separation:
+            idx = np.flatnonzero(ok)
+            if len(idx):
+                ok[idx] = ~self._separated(positions[idx])
         idx = np.flatnonzero(ok)
         if len(idx):
             ok[idx] = ~self._node_hits(t[idx], positions[idx])
@@ -219,6 +229,19 @@ class LabelRules:
         hits = np.zeros(len(positions), dtype=bool)
         found = self.obstacles.edge_tree.query(translate_many(self.ink_clear, positions), predicate='intersects')
         hits[found[0]] = True
+        return hits
+
+    def _separated(self, positions: np.ndarray) -> np.ndarray:
+        '''
+        Whether an edge not at the label's node crosses the shortest line from the
+        node to the letters (the label is read as lying beyond that edge).
+        '''
+        hits = np.zeros(len(positions), dtype=bool)
+        lines = shapely.shortest_line(shapely.points(self.node), translate_many(self.shape.ink, positions))
+        i, j = self.obstacles.edge_tree.query(lines, predicate='intersects')
+        if len(i):
+            other = np.array([self.node_id not in self.obstacles.edge_ends[e] for e in j], dtype=bool)
+            hits[i[other]] = True
         return hits
 
     def _node_hits(self, t: np.ndarray, positions: np.ndarray) -> np.ndarray:

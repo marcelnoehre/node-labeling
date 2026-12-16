@@ -86,6 +86,9 @@ labels = label('path/to/graph.graphml', cfg=Config(top_k=200))
 | | `padding_mm` | Label padding in mm (version 2). `None` scales 1.45 mm at 8 pt with the font size |
 | | `label_layers` | Labels above (below) nodes of one height share the baseline of their last (first) row; a label that does not fit there sits beside its node (version 2) |
 | | `node_association` | A label at its node keeps every other edge at least as far from its letters as its node; where that is impossible, both gaps are made as even as possible (version 2) |
+| | `edge_separation` | No edge may run between a label at its node and the node; such a label gets a binder instead (version 2) |
+| | `marker_half_plane` | Where "above / below the node" is measured from (version 2): `'off'` 75 % of the letters beyond the node centre; `'prefer'` (default) the same limit, but positions with 75 % beyond the top / bottom of the drawn node come first; `'hard'` only those (more labels get binders) |
+| | `diagram_outline` | What counts as inside the diagram for overflow labels and outer nodes (version 2): `'faces'` (default) the outer face of the drawing, `'alpha'` the alpha shape, which also covers empty notches between outer edges |
 | **Grid**| `grid_step` | Grid step size |
 | | `min_label_dist` | Minimum label distance from drawing |
 | | `max_label_dist` | Maximum label distance from drawing |
@@ -120,6 +123,7 @@ labels = label('path/to/graph.graphml', cfg=Config(top_k=200))
 | | `w_overflow_balance` | Weight of crowding around an overflow label (less than 5 mm free space on a side, squared), so it keeps room to its neighbours and sits in the middle of tight gaps (version 2) |
 | | `overflow_inside_mm` | Cost of an overflow label position inside the diagram, in mm (version 2) |
 | | `fallback_moves` | A label that finds no free position with a binder may move up to this many of the overflow labels that block it most (they are placed again around it; version 2, 0: never) |
+| | `routed_binders` | Last fallback for a label that still has no binder: a binder found by path finding through the diagram, crossing edges at right angles and keeping clear of letters and nodes (version 2) |
 
 ## License
 Shield: [![CC BY 4.0][cc-by-shield]][cc-by]

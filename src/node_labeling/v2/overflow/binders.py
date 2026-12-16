@@ -28,6 +28,12 @@ ROOM_MM: float = 3.0
 ROOM_CURVE_MM: float = 0.75
 ROOM_LENGTH: float = 0.05
 ROOM_MAX_BEND: float = 22.5
+ROOM_PORT: float = 0.3
+ROOM_EDGES: bool = True
+ROOM_CROSS_DEG: float = 30.0
+PORT_SLACK_MM: float = 1.0
+GAP_CLEAR: bool = True
+NODE_KEEP_EPS: float = 1e-9
 
 @dataclass
 class Layout:
@@ -49,6 +55,8 @@ class Layout:
         index over the pads of `direct`
     body_tree : STRtree
         index over the bodies of `direct` (letters with closed gaps + edge clearance)
+    gap_tree : STRtree
+        index over the gaps of `direct` between letters and node (`node_gap`); empty unless `GAP_CLEAR`
     face_tree : STRtree
         index over the bounded faces
     dual : Dict[int, Set[int]]
@@ -62,6 +70,7 @@ class Layout:
     ink_tree: STRtree
     pad_tree: STRtree
     body_tree: STRtree
+    gap_tree: STRtree
     face_tree: STRtree
     dual: Dict[int, Set[int]]
     faces_of: Dict[Hashable, Set[int]]
@@ -92,6 +101,7 @@ class Layout:
         inks = [c.ink for c in direct]
         pads = [c.pad for c in direct]
         bodies = [c.body for c in direct]
+        gaps = [g for g in map(node_gap, direct) if g is not None] if GAP_CLEAR else []
         shapely.prepare(inks + pads + bodies)
         polys = []
         for face in bounded_faces:
@@ -110,7 +120,8 @@ class Layout:
             fs = fs if len(fs) > 1 else fs + [-1]
             for a in fs:
                 dual[a].update(b for b in fs if b != a)
-        return cls(G, obstacles, direct, STRtree(inks), STRtree(pads), STRtree(bodies), STRtree(polys), dual, faces_of)
+        return cls(G, obstacles, direct, STRtree(inks), STRtree(pads), STRtree(bodies), STRtree(gaps), STRtree(polys),
+                   dual, faces_of)
 
     def min_crossings(self, node_id: Hashable, point: Tuple[float, float]) -> int:
         '''
@@ -156,6 +167,51 @@ class Layout:
         '''
         x, y = self.G.nodes[node_id]['pos']
         return float(x), float(y)
+
+def node_keep(node: Tuple[float, float], xy: np.ndarray) -> np.ndarray:
+    '''
+    Least distance a binder from `node` keeps to other nodes (T14.1): `NODE_RADIUS`,
+    or for a node closer than that to the own node (markers drawn almost on top
+    of each other) its distance to the own node, so the binder can still leave its
+    node, away from the other one.
+
+    Parameters
+    ----------
+    node : Tuple[float, float]
+        the binder's node
+    xy : np.ndarray
+        (n, 2) other nodes
+
+    Returns
+    -------
+    keep : np.ndarray
+        least distance per other node (normalized units)
+    '''
+    own = np.hypot(*(np.asarray(xy, dtype=float) - np.asarray(node, dtype=float)).T)
+    return np.minimum(NODE_RADIUS, own - NODE_KEEP_EPS)
+
+def node_gap(candidate: Candidate) -> Optional[LineString]:
+    '''
+    Gap between a label at its node and the node (T13.11): the shortest line
+    from the node centre to the letters, outside the node marker. A binder that
+    crosses it runs between the label and its node.
+
+    Parameters
+    ----------
+    candidate : Candidate
+        label at its node
+
+    Returns
+    -------
+    gap : Optional[LineString]
+        from the marker outline to the nearest letter, None if the letters reach into the marker
+    '''
+    node = np.asarray(candidate.node_pos, dtype=float)
+    near = np.asarray(shapely.shortest_line(Point(node), candidate.ink).coords[-1], dtype=float)
+    d = float(np.hypot(*(near - node)))
+    if d <= MARKER_RADIUS:
+        return None
+    return LineString([node + (near - node) * (MARKER_RADIUS / d), near])
 
 def attach(candidate: Candidate) -> Binder:
     '''
@@ -239,8 +295,8 @@ class Conflicts:
     ----------
     hard : int
         hits of other labels (strict: pads, soft: bodies = letters with closed gaps + edge clearance) and placed
-        overflow labels, nodes closer than
-        `NODE_RADIUS`, attachment closer than `NODE_RADIUS` to a forbidden edge, a binder dot that comes closer
+        overflow labels, gaps between a label at its node and the node (`node_gap`), nodes closer than
+        `NODE_RADIUS` (or than they are to the own node, `node_keep`), attachment closer than `NODE_RADIUS` to a forbidden edge, a binder dot that comes closer
         than `DOT_CLEARANCE_MM` to anything (edges, node markers, letters, binders, dots); curves also:
         passing through the own label, loops, leaving the node along one of its edges
     binder_cross : int
@@ -340,11 +396,13 @@ def conflicts(
 
     tree = layout.body_tree if soft else layout.pad_tree
     hard += len(tree.query(line, predicate='intersects'))
+    hard += len(layout.gap_tree.query(line, predicate='intersects'))
 
     obst = layout.obstacles
     others = np.array([nid != candidate.node_id for nid in obst.node_ids], dtype=bool)
     if others.any():
-        hard += int((shapely.distance(line, shapely.points(obst.node_xy[others])) < NODE_RADIUS).sum())
+        xy = obst.node_xy[others]
+        hard += int((shapely.distance(line, shapely.points(xy)) < node_keep(candidate.node_pos, xy)).sum())
 
     end = Point(binder.end)
     for a, b in edges or []:
@@ -477,13 +535,13 @@ def _curve_faults(layout: Layout, candidate: Candidate, binder: Binder) -> int:
             break
     return faults
 
-def curve(candidate: Candidate, alpha: float, beta: float) -> Binder:
+def curve(candidate: Candidate, alpha: float, beta: float, end: Optional[np.ndarray] = None) -> Binder:
     '''
     Cubic binder leaving the node at `alpha` and arriving at the label at `beta`
     (degrees, relative to the chord; same sign = one bend, opposite signs = S).
     The control points sit `CONTROL_FRACTION` of the chord along the end
     directions. The attachment is the dot ring point nearest to the second
-    control point, so the curve arrives from outside (one re-pick).
+    control point, so the curve arrives from outside (one re-pick), or `end`.
 
     Parameters
     ----------
@@ -493,6 +551,8 @@ def curve(candidate: Candidate, alpha: float, beta: float) -> Binder:
         leaving angle at the node
     beta : float
         arriving angle at the label
+    end : Optional[np.ndarray]
+        fixed attachment (a dot ring point), None: as above
 
     Returns
     -------
@@ -508,10 +568,13 @@ def curve(candidate: Candidate, alpha: float, beta: float) -> Binder:
         u = chord / length if length > 0 else np.array([1.0, 0.0])
         return p0 + CONTROL_FRACTION * length * _rotate(u, alpha), p3 - CONTROL_FRACTION * length * _rotate(u, -beta)
 
-    p3 = np.asarray(attach(candidate).end)
-    _, p2 = controls(p3)
-    a = ring.interpolate(ring.project(Point(p2)))
-    p3 = np.array([a.x, a.y])
+    if end is None:
+        p3 = np.asarray(attach(candidate).end)
+        _, p2 = controls(p3)
+        a = ring.interpolate(ring.project(Point(p2)))
+        p3 = np.array([a.x, a.y])
+    else:
+        p3 = np.asarray(end, dtype=float)
     p1, p2 = controls(p3)
     return Binder(start=candidate.node_pos, end=(float(p3[0]), float(p3[1])),
                   controls=((float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))))
@@ -526,12 +589,14 @@ def curve_angles(binder: Binder) -> Tuple[float, float]:
     Returns
     -------
     alpha, beta : Tuple[float, float]
-        leaving and arriving angle in degrees relative to the chord (0, 0 for straight binders)
+        leaving and arriving angle in degrees relative to the chord (0, 0 for straight binders; routed paths:
+        their first and last segment)
     '''
     if binder.straight:
         return 0.0, 0.0
     p0, p3 = np.asarray(binder.start), np.asarray(binder.end)
-    p1, p2 = (np.asarray(c) for c in binder.controls)
+    inner = binder.knots if binder.routed else binder.controls
+    p1, p2 = np.asarray(inner[0]), np.asarray(inner[-1])
     chord = p3 - p0
     return _signed_angle(chord, p1 - p0), _signed_angle(p3 - p2, chord)
 
@@ -647,10 +712,61 @@ def route(
         return _roomier(layout, lid, candidate, overflow, cfg, min(usable, key=key), soft, edges, max_edge_crossings, allow_binder_crossings)
     return min(found, key=key) if any_binder else None
 
-def binder_room(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate]) -> float:
+def natural_port(candidate: Candidate) -> np.ndarray:
+    '''
+    The attachment a reader expects (8 positions, as v1's label positions): the
+    node's place relative to the bounding box of the letters picks a corner
+    (node beyond two sides) or the middle of a side (node beyond one side), and
+    the port is the dot ring point nearest to it. A node over the letters' box
+    (only possible inside a row gap) picks the side it is nearest to.
+
+    Parameters
+    ----------
+    candidate : Candidate
+        overflow label at its position
+
+    Returns
+    -------
+    port : np.ndarray
+        (2,) point on the dot ring
+    '''
+    x0, y0, x1, y1 = candidate.ink.bounds
+    nx_, ny_ = candidate.node_pos
+    col = 0 if nx_ < x0 else 2 if nx_ > x1 else 1
+    row = 0 if ny_ < y0 else 2 if ny_ > y1 else 1
+    if col == 1 and row == 1:
+        d = [nx_ - x0, x1 - nx_, ny_ - y0, y1 - ny_]
+        col, row = [(0, 1), (2, 1), (1, 0), (1, 2)][int(np.argmin(d))]
+    target = Point((x0, (x0 + x1) / 2.0, x1)[col], (y0, (y0 + y1) / 2.0, y1)[row])
+    ring = candidate.dot_ring.exterior
+    p = ring.interpolate(ring.project(target))
+    return np.array([p.x, p.y])
+
+def port_offset(candidate: Candidate, binder: Binder) -> float:
+    '''
+    Parameters
+    ----------
+    candidate : Candidate
+        overflow label at its position
+    binder : Binder
+        its binder
+
+    Returns
+    -------
+    offset : float
+        distance of the binder dot from the natural port (`natural_port`, mm)
+    '''
+    return float(np.hypot(*(np.asarray(binder.end) - natural_port(candidate)))) * MM_PER_UNIT
+
+def binder_room(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate],
+                edges: bool = False) -> float:
     '''
     Free space around a binder: its distance to the letters of the other labels
     (at their nodes and placed overflow labels) and to the other node markers.
+    With `edges` also to the edges that do not end at the label's node and that
+    the binder does not cross; a crossed edge counts as `ROOM_MM` scaled down
+    by its crossing angle below `ROOM_CROSS_DEG` (a binder that crosses at a
+    flat angle runs along the edge).
 
     Parameters
     ----------
@@ -680,12 +796,44 @@ def binder_room(layout: Layout, lid: int, candidate: Candidate, binder: Binder, 
     nodes = nodes[np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) > OWN_EPS]
     if len(nodes):
         d = min(d, float(shapely.distance(line, shapely.points(nodes)).min()) - MARKER_RADIUS)
+    if edges:
+        d = min(d, _edge_room(layout, candidate, line))
     return d * MM_PER_UNIT
+
+def _edge_room(layout: Layout, candidate: Candidate, line: LineString) -> float:
+    '''
+    Free space of a binder towards the edges (see `binder_room`), normalized units.
+    '''
+    obst = layout.obstacles
+    reach = ROOM_MM / MM_PER_UNIT
+    d = np.inf
+    for e in obst.edge_tree.query(line, predicate='dwithin', distance=reach):
+        if candidate.node_id in obst.edge_ends[e]:
+            continue
+        edge = obst.edges[e]
+        if not line.intersects(edge):
+            d = min(d, line.distance(edge))
+            continue
+        a = np.asarray(edge.coords)
+        u = (a[-1] - a[0]) / max(np.hypot(*(a[-1] - a[0])), 1e-12)
+        coords = np.asarray(line.coords)
+        hit = line.intersection(edge)
+        for p in shapely.get_coordinates(hit):
+            t = line.project(Point(p))
+            i = int(np.clip(np.searchsorted(np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(coords, axis=0).T))]), t) - 1,
+                            0, len(coords) - 2))
+            v = coords[i + 1] - coords[i]
+            v = v / max(np.hypot(*v), 1e-12)
+            angle = np.degrees(np.arccos(np.clip(abs(float(np.dot(u, v))), 0.0, 1.0)))
+            d = min(d, reach * min(1.0, angle / ROOM_CROSS_DEG))
+    return d
 
 def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate], shortest: float) -> float:
     '''
-    Free space around a binder up to `ROOM_MM`, minus `ROOM_CURVE_MM` for a curve
-    and `ROOM_LENGTH` per mm it is longer than the shortest binder.
+    Free space around a binder up to `ROOM_MM` (with `ROOM_EDGES` also towards
+    edges, see `binder_room`), minus `ROOM_CURVE_MM` for a curve, `ROOM_LENGTH`
+    per mm it is longer than the shortest binder and `ROOM_PORT` per mm its dot
+    is away from the natural port (`natural_port`).
 
     Parameters
     ----------
@@ -707,9 +855,10 @@ def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, 
     score : float
         larger is better (mm)
     '''
-    room = min(binder_room(layout, lid, candidate, binder, overflow), ROOM_MM)
+    room = min(binder_room(layout, lid, candidate, binder, overflow, ROOM_EDGES), ROOM_MM)
     longer = max(binder.length - shortest, 0.0) * MM_PER_UNIT
-    return room - (0.0 if binder.straight else ROOM_CURVE_MM) - ROOM_LENGTH * longer
+    port = ROOM_PORT * port_offset(candidate, binder) if ROOM_PORT > 0 else 0.0
+    return room - (0.0 if binder.straight else ROOM_CURVE_MM) - ROOM_LENGTH * longer - port
 
 def _roomier(
         layout: Layout,
@@ -724,11 +873,13 @@ def _roomier(
         allow_binder_crossings: bool
 ) -> Tuple[Binder, 'Conflicts']:
     '''
-    If the chosen binder passes another label or node closer than `ROOM_MM`, the
-    binder with the best `_room_score` among straight binders to every dot ring
-    point and gentle curves (one bend up to `ROOM_MAX_BEND`) that are acceptable
-    and have no more conflicts. The binder then runs in the middle between the
-    labels it passes (largest smallest distance) and attaches anywhere on the ring.
+    If the chosen binder passes another label or node (with `ROOM_EDGES` also an
+    edge) closer than `ROOM_MM`, or its dot is more than `PORT_SLACK_MM` away from
+    the natural port, the binder with the best `_room_score` among straight
+    binders to every dot ring point and gentle curves (one bend up to
+    `ROOM_MAX_BEND`) that are acceptable and have no more conflicts. The binder
+    then runs in the middle between the labels it passes (largest smallest
+    distance) and attaches near the natural port where it can.
 
     Parameters
     ----------
@@ -753,15 +904,26 @@ def _roomier(
         roomiest acceptable binder
     '''
     b0, c0 = best
-    if binder_room(layout, lid, candidate, b0, overflow) >= ROOM_MM:
+    if binder_room(layout, lid, candidate, b0, overflow, ROOM_EDGES) >= ROOM_MM and \
+            (ROOM_PORT <= 0 or port_offset(candidate, b0) <= PORT_SLACK_MM):
         return best
     shortest = attach(candidate).length
     score = _room_score(layout, lid, candidate, b0, overflow, shortest)
     options = alternatives(candidate)[1:]
+    port = natural_port(candidate) if ROOM_PORT > 0 else None
+    if port is not None:
+        node = np.asarray(candidate.node_pos)
+        d = port - node
+        n = float(np.hypot(*d))
+        if n > OWN_EPS and not LineString([node, port - d / n * OWN_EPS]).intersects(candidate.dot_ring):
+            options.append(Binder(start=candidate.node_pos, end=(float(port[0]), float(port[1]))))
     if cfg.curved_binders:
         for b in np.arange(BEND_STEP, ROOM_MAX_BEND + 1e-9, BEND_STEP):
             for side in (1, -1):
-                options += [curve(candidate, side * a1, side * b1) for a1, b1 in ((b, b), (b, b / 2), (b / 2, b))]
+                for a1, b1 in ((b, b), (b, b / 2), (b / 2, b)):
+                    options.append(curve(candidate, side * a1, side * b1))
+                    if port is not None:
+                        options.append(curve(candidate, side * a1, side * b1, port))
     for b in options:
         c = conflicts(layout, lid, candidate, b, overflow, soft, edges)
         if not c.acceptable(soft, max_edge_crossings) or (not allow_binder_crossings and c.binder_cross):
@@ -782,10 +944,11 @@ def straighten(
 ) -> Dict[int, Candidate]:
     '''
     Final pass (T8.4): a curved binder becomes straight if the straight binder has
-    no more conflicts (hard, then crossings) in the final layout; otherwise the
+    no more conflicts (hard, then crossings) and no more binder crossings (T14.4: not
+    edge crossings traded for binder crossings) in the final layout; otherwise the
     smallest bend that keeps the conflicts is used (S-curves become one bend
     where possible). A change is only made if it does not lower the binder's
-    `_room_score` (curves chosen for room stay).
+    `_room_score` (curves chosen for room stay). Routed paths (T14) stay.
 
     Parameters
     ----------
@@ -806,7 +969,7 @@ def straighten(
         overflow labels with straightened binders
     '''
     for lid, c in overflow.items():
-        if c.binder is None or c.binder.straight:
+        if c.binder is None or c.binder.straight or c.binder.routed:
             continue
         soft = lid not in strict
         edges = edges_of(lid) if (edges_of and not soft) else None
@@ -821,6 +984,7 @@ def straighten(
         for b in trials:
             new = conflicts(layout, lid, c, b, overflow, soft, edges)
             if (new.hard, new.crossings) <= (current.hard, current.crossings) and new.acceptable(soft) \
+                    and new.binder_cross <= current.binder_cross \
                     and _room_score(layout, lid, c, b, overflow, shortest) >= score - 1e-9:
                 overflow[lid] = c.moved(c.position, b)
                 break

@@ -13,6 +13,8 @@ from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.utils.intervals import IntervalSet
 
 HALF_PLANE_SHARE: float = 0.75
+LAYER_NEAR_ROW: bool = True
+NEAR_ROW_PT: float = 1.0
 
 @dataclass(frozen=True, eq=False)
 class Slider:
@@ -45,7 +47,8 @@ class Slider:
     split_y: float
 
     @classmethod
-    def build(cls, node: Tuple[float, float], shape: LabelShape, label_type: LabelType, node_radius: float = 0.0) -> 'Slider':
+    def build(cls, node: Tuple[float, float], shape: LabelShape, label_type: LabelType, node_radius: float = 0.0,
+              split_offset: float = 0.0) -> 'Slider':
         '''
         Parameters
         ----------
@@ -57,13 +60,16 @@ class Slider:
             general (whole outline), intent (label above the node) or extent (below)
         node_radius : float
             distance the node center keeps to the pad outline
+        split_offset : float
+            the share is counted from this far above (intent) / below (extent) the
+            node center, e.g. the marker radius (`split_line`)
 
         Returns
         -------
         slider : Slider
             slider of the label around its node
         '''
-        split_y = split_line(shape, label_type)
+        split_y = split_line(shape, label_type, split_offset)
         outline = shape.pad if node_radius <= 0 else _grow_outline(shape.pad, node_radius)
         arc, closed = slider_arc(outline, label_type, split_y)
         return cls(node=(float(node[0]), float(node[1])), arc=arc, closed=closed, split_y=split_y)
@@ -164,14 +170,16 @@ class Slider:
                 out.append((t0[i] + a * seg[i], t0[i] + b * seg[i]))
         return IntervalSet(out)
 
-def layer_slider(node: Tuple[float, float], shape: LabelShape, label_type: LabelType, gap: float, reach: float) -> Slider:
+def layer_slider(node: Tuple[float, float], shape: LabelShape, label_type: LabelType, gap: float, reach: float,
+                 split_offset: float = 0.0) -> Slider:
     '''
     Drawing points of a label on its layer line: the baseline of the row next to
     the node (intent: last row, label above the node; extent: first row, label
     below) keeps the vertical distance `gap` from the node, so labels of one type at
     nodes of one height share that line. The node may be anywhere above (below) the
-    letters and up to `reach` beyond their ends. A straight slider, parameterized by
-    arc length like the outline slider.
+    letters of that row (`LAYER_NEAR_ROW`; else of the whole label) and up to `reach`
+    beyond their ends. A straight slider, parameterized by arc length like the
+    outline slider.
 
     Parameters
     ----------
@@ -185,16 +193,54 @@ def layer_slider(node: Tuple[float, float], shape: LabelShape, label_type: Label
         vertical distance from the node to the baseline next to it
     reach : float
         how far the node may be beyond the ends of the letters (horizontally)
+    split_offset : float
+        see `Slider.build`
 
     Returns
     -------
     slider : Slider
         straight slider of the label
     '''
-    x0, _, x1, _ = shape.ink.bounds
+    x0, x1 = near_row_x(shape, label_type) if LAYER_NEAR_ROW else (shape.ink.bounds[0], shape.ink.bounds[2])
     y = shape.last_baseline - gap if label_type == LabelType.INTENT else shape.first_baseline + gap
     arc = LineString([(x0 - reach, y), (x1 + reach, y)])
-    return Slider(node=(float(node[0]), float(node[1])), arc=arc, closed=False, split_y=split_line(shape, label_type))
+    return Slider(node=(float(node[0]), float(node[1])), arc=arc, closed=False,
+                  split_y=split_line(shape, label_type, split_offset))
+
+def near_row_x(shape: LabelShape, label_type: LabelType) -> Tuple[float, float]:
+    '''
+    Horizontal extent of the letters of the row next to the node: the last row of
+    an intent label (above the node), the first row of an extent label. A row is
+    cut at `NEAR_ROW_PT` beyond its baseline, where the next row's letters cannot
+    reach (rows are `V2_ROW_SKIP_PT` closer than TeX's normal distance, so their
+    letters may touch the neighbouring row's baseline).
+
+    Parameters
+    ----------
+    shape : LabelShape
+        label shape
+    label_type : LabelType
+        intent or extent
+
+    Returns
+    -------
+    x0, x1 : Tuple[float, float]
+        left and right end of that row's letters, relative to the drawing point
+        (the whole label's for one row or without baselines)
+    '''
+    x0, y0, x1, y1 = shape.ink.bounds
+    if shape.baselines is None or abs(shape.first_baseline - shape.last_baseline) < 1e-12:
+        return x0, x1
+    d = NEAR_ROW_PT * 25.4 / 72.0 / MM_PER_UNIT
+    if label_type == LabelType.INTENT:
+        band = shapely.box(x0 - 1.0, y0 - 1.0, x1 + 1.0, shape.last_baseline + d)
+    else:
+        band = shapely.box(x0 - 1.0, shape.first_baseline + d, x1 + 1.0, y1 + 1.0)
+    row = shape.ink.intersection(band)
+    if row.is_empty:
+        return x0, x1
+    r0, _, r1, _ = row.bounds
+    return r0, r1
 
 def _grow_outline(pad: Polygon, r: float) -> Polygon:
     '''
@@ -213,12 +259,14 @@ def _grow_outline(pad: Polygon, r: float) -> Polygon:
     grown = pad.buffer(r).simplify(SHAPE_TOLERANCE_MM / MM_PER_UNIT)
     return Polygon(grown.exterior)
 
-def split_line(shape: LabelShape, label_type: LabelType) -> float:
+def split_line(shape: LabelShape, label_type: LabelType, offset: float = 0.0) -> float:
     '''
     Height that separates the label's side of the node from the other side:
     `HALF_PLANE_SHARE` of the letters' height lie above it (intent) or below it
     (extent), so a label on the node's side reads as above (below) the node and
     not as next to it (0.5: the center line). General labels: the center line.
+    The node center keeps `offset` from it: with the marker radius the share
+    counts from the top (intent) / bottom (extent) of the drawn node.
 
     Parameters
     ----------
@@ -226,18 +274,21 @@ def split_line(shape: LabelShape, label_type: LabelType) -> float:
         label shape
     label_type : LabelType
         label type
+    offset : float
+        distance between the node center and the line the share counts from
 
     Returns
     -------
     split_y : float
-        split line height, relative to the drawing point
+        height relative to the drawing point at or below (intent) / above
+        (extent) which the node center lies
     '''
     _, y0, _, y1 = shape.ink.bounds
     rest = (1.0 - HALF_PLANE_SHARE) * (y1 - y0)
     if label_type == LabelType.INTENT:
-        return y0 + rest
+        return y0 + rest - offset
     if label_type == LabelType.EXTENT:
-        return y1 - rest
+        return y1 - rest + offset
     return (y0 + y1) / 2.0
 
 def slider_arc(pad: Polygon, label_type: LabelType, split_y: float) -> Tuple[LineString, bool]:

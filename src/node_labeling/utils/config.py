@@ -27,6 +27,9 @@ class Config:
     padding_mm: Optional[float] = None
     label_layers: bool = True           # labels above / below nodes of one height share a baseline (version 2)
     node_association: bool = True       # labels at their node keep other edges at least as far as their node (version 2)
+    edge_separation: bool = True        # no edge between a label at its node and the node, else a binder (version 2)
+    marker_half_plane: str = 'prefer'   # labels clearly above / below the node marker: 'off', 'prefer' or 'hard' (version 2)
+    diagram_outline: str = 'faces'      # inside of the diagram: 'faces' (outer face of the drawing) or 'alpha' (alpha shape) (version 2)
     # grid
     grid_step: float = 0.5
     min_label_dist: float = 1.0
@@ -69,3 +72,4 @@ class Config:
     w_overflow_balance: float = 2.0     # weight of crowding (less than 5 mm free space on a side)
     overflow_inside_mm: float = 2.0     # cost of a position inside the diagram (mm)
     fallback_moves: int = 3             # most blocking overflow labels moved for a label without position (0: none)
+    routed_binders: bool = True         # last fallback: binders found by path finding through the diagram (version 2)

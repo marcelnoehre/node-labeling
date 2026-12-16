@@ -14,6 +14,7 @@ from node_labeling.v2.label.sliding import SlidingLabel, collect_labels, prepare
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.overflow.binders import Layout
 from node_labeling.v2.overflow.freespace import place_overflow
+from node_labeling.v2.utils.outline import face_outline
 
 def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> Optional[Dict[int, Candidate]]:
     '''
@@ -77,6 +78,10 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
     # faces
     start_time = time.perf_counter()
     alpha_shape, bounded_faces, areas, centroids = extract_faces(G)
+    if cfg.diagram_outline == 'faces':
+        alpha_shape = face_outline(G, bounded_faces, alpha_shape)
+    elif cfg.diagram_outline != 'alpha':
+        raise ValueError(f'unknown diagram outline {cfg.diagram_outline!r}, expected faces or alpha')
     topology_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
         print(f"\033[1;36m[RUNTIME]\033[0m Compute topology: \033[1;32m{topology_duration:.2f} ms\033[0m")
