@@ -6,9 +6,8 @@ from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from typing import Optional, Tuple
 from shapely import affinity
-from shapely.geometry import Point, Polygon
+from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import nearest_points
 
 from node_labeling.utils.config import Config
 from node_labeling.utils.constants import (
@@ -121,16 +120,48 @@ class LabelShape:
         '''
         return self.last_baseline - self.ink.bounds[1]
 
+    def exp_box(self, nodes: np.ndarray) -> np.ndarray:
+        '''
+        Box Q of the exp shape (`exp`) for node positions: one padding into every
+        direction whose side of the label does not face the node.
+
+        A side faces the node if the node lies beyond that side of the ink
+        bounding box (below the bottom: bottom, left of the left edge: left, both:
+        the lower-left corner). Q = [x0, x1] × [y0, y1] has 0 on the facing sides
+        and ±padding on the others, e.g. node below: [-p, p] × [0, p], lower-left
+        corner: [0, p] × [0, p], beside the left side: [0, p] × [-p, p]. A node
+        inside the ink bounding box faces no side, so Q = [-p, p] × [-p, p].
+
+        Parameters
+        ----------
+        nodes : np.ndarray
+            (n, 2) node positions, relative to the drawing point
+
+        Returns
+        -------
+        boxes : np.ndarray
+            (n, 4) boxes (x0, y0, x1, y1)
+        '''
+        nodes = np.asarray(nodes, dtype=float).reshape(-1, 2)
+        bx0, by0, bx1, by1 = self.ink.bounds
+        p = self.padding
+        return np.column_stack([
+            np.where(nodes[:, 0] < bx0, 0.0, -p),
+            np.where(nodes[:, 1] < by0, 0.0, -p),
+            np.where(nodes[:, 0] > bx1, 0.0, p),
+            np.where(nodes[:, 1] > by1, 0.0, p),
+        ])
+
     def exp(self, node: Tuple[float, float]) -> Polygon:
         '''
-        Pad grown by one padding away from the node, so nothing sits right behind
-        the label and its node assignment stays unambiguous.
+        Pad grown by one padding on every side that does not face the node, so
+        nothing sits right beside or behind the label and its node assignment
+        stays unambiguous.
 
-        The direction comes from the outline normal at the node, i.e. from the
-        nearest ink point to the node. With a = that direction, the pad is swept
-        by the rectangle spanned by `padding * a / max(|ax|, |ay|)`: one padding
-        on the far side at side positions, on both far sides at corner positions
-        (as v1 does for its boxes).
+        The exp shape is the Minkowski sum pad ⊕ Q with the box Q of `exp_box`:
+        at a side position (node below) the pad grows on the top, the left and the
+        right, at a corner position (node at the lower left) on the top and the
+        right.
 
         Parameters
         ----------
@@ -142,17 +173,8 @@ class LabelShape:
         exp : Polygon
             expanded shape, relative to the drawing point
         '''
-        ink_pt, _ = nearest_points(self.ink, Point(node))
-        away = np.array([ink_pt.x - node[0], ink_pt.y - node[1]])
-        norm = np.linalg.norm(away)
-        if norm < 1e-12:
-            c = self.pad.centroid
-            away = np.array([c.x - node[0], c.y - node[1]])
-            norm = np.linalg.norm(away)
-        if norm < 1e-12:
-            return self.overflow_exp
-        reach = self.padding * away / np.max(np.abs(away))
-        return _sweep_rect(self.pad, reach[0], reach[1])
+        x0, y0, x1, y1 = self.exp_box(np.array([node]))[0]
+        return _sweep_box(self.pad, x0, y0, x1, y1)
 
     @cached_property
     def spacer(self) -> Polygon:
@@ -308,35 +330,33 @@ def _grow(ink: BaseGeometry, distance: float) -> Polygon:
     grown = Polygon(grown.exterior).simplify(SHAPE_TOLERANCE_MM / MM_PER_UNIT)
     return Polygon(grown.exterior)
 
-def _sweep_rect(poly: Polygon, rx: float, ry: float) -> Polygon:
+def _sweep_box(poly: Polygon, x0: float, y0: float, x1: float, y1: float) -> Polygon:
     '''
-    Minkowski sum of a polygon and the axis-parallel rectangle spanned by the
-    origin and (rx, ry), i.e. the area the polygon covers while moving anywhere
-    in that rectangle.
+    Minkowski sum of a polygon and the axis-parallel box [x0, x1] × [y0, y1]
+    (which contains the origin), i.e. the area the polygon covers while moving
+    anywhere in that box.
 
     Every point of the sum outside the polygon lies on an edge moved by a vector
-    of the rectangle, so the sum is the polygon plus one hull (edge ⊕ rectangle)
-    for each edge that faces a rectangle corner.
+    of the box, so the sum is the polygon plus one hull (edge ⊕ box) for each
+    edge that faces a box corner.
 
     Parameters
     ----------
     poly : Polygon
         hole-free polygon
-    rx : float
-        x-extent of the rectangle (signed)
-    ry : float
-        y-extent of the rectangle (signed)
+    x0, y0, x1, y1 : float
+        box bounds, x0 <= 0 <= x1 and y0 <= 0 <= y1
 
     Returns
     -------
     swept : Polygon
         swept polygon
     '''
-    if math.hypot(rx, ry) < 1e-12:
+    if max(-x0, x1, -y0, y1) < 1e-12:
         return poly
     ring = np.asarray(shapely.orient_polygons(poly).exterior.coords)
     a, b = ring[:-1], ring[1:]
-    corners = np.array([(0.0, 0.0), (rx, 0.0), (rx, ry), (0.0, ry)])
+    corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
     normal = np.column_stack([b[:, 1] - a[:, 1], a[:, 0] - b[:, 0]])
     front = (normal @ corners.T).max(axis=1) > 1e-15
     a, b = a[front], b[front]

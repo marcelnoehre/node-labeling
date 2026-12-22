@@ -98,10 +98,11 @@ def _compute_label_candidates(
         itr = (ink_cx + half_iw, ink_cy + half_ih)
         ibr, itl = (itr[0], ibl[1]), (ibl[0], itr[1])
 
-        exp_l = padding if is_right else 0
-        exp_r = padding if is_left else 0
-        exp_t = padding if is_bottom else 0
-        exp_b = padding if is_top else 0
+        # expand every side the anchor does not touch (B: top, left, right; BL: top, right)
+        exp_l = 0 if is_left else padding
+        exp_r = 0 if is_right else padding
+        exp_t = 0 if is_top else padding
+        exp_b = 0 if is_bottom else padding
 
         ebl = (pbl[0] - exp_l, pbl[1] - exp_b)
         etr = (ptr[0] + exp_r, ptr[1] + exp_t)

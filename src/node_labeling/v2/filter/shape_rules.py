@@ -289,7 +289,8 @@ class LabelRules:
 
     def exp_reach(self, t: np.ndarray) -> np.ndarray:
         '''
-        Sweep vector of the exp shape at slider positions (see `LabelShape.exp`).
+        Box Q of the exp shape at slider positions: one padding into every
+        direction whose side does not face the node (see `LabelShape.exp_box`).
 
         Parameters
         ----------
@@ -299,15 +300,9 @@ class LabelRules:
         Returns
         -------
         reach : np.ndarray
-            (n, 2) reach vectors
+            (n, 4) boxes (x0, y0, x1, y1)
         '''
-        q = self.slider.local(t)
-        lines = shapely.shortest_line(self.shape.ink, shapely.points(q))
-        ink_pt = shapely.get_coordinates(lines).reshape(-1, 2, 2)[:, 0]
-        away = ink_pt - q
-        scale = np.abs(away).max(axis=1)
-        scale[scale < 1e-12] = np.inf
-        return self.shape.padding * away / scale[:, None]
+        return self.shape.exp_box(self.slider.local(t))
 
     def _half_plane(self, positions: np.ndarray) -> np.ndarray:
         split = positions[:, 1] + self.slider.split_y
@@ -348,8 +343,9 @@ class LabelRules:
 
     def _node_hits(self, t: np.ndarray, positions: np.ndarray) -> np.ndarray:
         '''
-        A node X lies in exp = pad ⊕ [0, reach] iff the box spanned by X and
-        X - reach meets the pad, so the exp shape is never built.
+        A node X lies in exp = pad ⊕ Q (Q = [qx0, qx1] × [qy0, qy1], see
+        `exp_reach`) iff the box X - Q = [X_x - qx1, X_x - qx0] × [X_y - qy1, X_y - qy0]
+        meets the pad, so the exp shape is never built.
         '''
         hits = np.zeros(len(positions), dtype=bool)
         if not len(self.other_xy):
@@ -362,12 +358,10 @@ class LabelRules:
         i, j = np.nonzero(near)
         if not len(i):
             return hits
-        reach = self.exp_reach(t[np.unique(i)])
-        reach = reach[np.searchsorted(np.unique(i), i)]
+        uniq = np.unique(i)
+        q = self.exp_reach(t[uniq])[np.searchsorted(uniq, i)]
         X = self.other_xy[j]
-        Y = X - reach
-        boxes = shapely.box(np.minimum(X[:, 0], Y[:, 0]), np.minimum(X[:, 1], Y[:, 1]),
-                            np.maximum(X[:, 0], Y[:, 0]), np.maximum(X[:, 1], Y[:, 1]))
+        boxes = shapely.box(X[:, 0] - q[:, 2], X[:, 1] - q[:, 3], X[:, 0] - q[:, 0], X[:, 1] - q[:, 1])
         pads = translate_many(self.shape.pad, positions[i])
         hit = shapely.intersects(pads, boxes)
         hits[i[hit]] = True
