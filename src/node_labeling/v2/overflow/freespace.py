@@ -3,8 +3,9 @@ import numpy as np
 import shapely
 
 from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Hashable, Iterator, List, Optional, Tuple
 
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
@@ -12,7 +13,7 @@ from shapely.strtree import STRtree
 from node_labeling.models.label_type import LabelType
 from node_labeling.utils.config import Config
 from node_labeling.utils.constants import DOT_CLEARANCE_MM, FOREIGN_NODE_MM, LINE_WIDTH, MM_PER_UNIT, NODE_GAP_MM, NODE_SIZE, OVERFLOW_EDGE_CLEARANCE_MM, PADDING_MM
-from node_labeling.v2.filter.shape_rules import clearance_shape
+from node_labeling.v2.filter.shape_rules import CIRCLE_HALF_WIDTH, clearance_shape
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.overflow.binders import (
@@ -52,6 +53,36 @@ FALLBACK_SPREAD: float = 3.0
 ROW_VARIANT_MM: float = 5.0
 HALF_PLANE_RADIUS: float = 2.0
 POSITION_EDGE_ROOM: bool = True
+DISC_TIER: float = 0.5  # outside the own disc: behind the half plane (1), ahead of the gap (GAP_TIER)
+
+@dataclass
+class _Region:
+    '''
+    Outline of a diagram for the overflow stage: the whole drawing, or an inner
+    diagram of a nested line diagram (T7).
+
+    Attributes
+    ----------
+    hull : Optional[Polygon]
+        outline polygon (prepared), None if degenerate
+    ring : Optional[np.ndarray]
+        its exterior coordinates
+    ring_line : Optional[LineString]
+        its exterior
+    ring_t : Optional[np.ndarray]
+        arc length at every ring vertex
+    '''
+    hull: Optional[object]
+    ring: Optional[np.ndarray]
+    ring_line: Optional[object]
+    ring_t: Optional[np.ndarray]
+
+    @classmethod
+    def of(cls, hull) -> '_Region':
+        if hull is None:
+            return cls(None, None, None, None)
+        ring = np.asarray(hull.exterior.coords, dtype=float)
+        return cls(hull, ring, shapely.LineString(ring), np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(ring, axis=0).T))]))
 
 def place_overflow(
         layout: Layout,
@@ -77,7 +108,8 @@ def place_overflow(
        label is not read as theirs
     2. quality, from the position alone (Q9.0): the half plane first (attribute
        labels above their node, object labels below; unless `cfg.marker_half_plane`
-       is 'off', above the top / below the bottom of the node marker; the other half plane
+       is 'off', above the top / below the bottom of the node marker, of a disc
+       (T7) always above its top / below its bottom; the other half plane
        only if nothing is left in the own one), then cost = closeness to the node +
        `cfg.w_overflow_balance` · crowding + `W_BINDER_ROOM` · binder crowding +
        `cfg.overflow_inside_mm` inside the diagram (all in mm). Binder crowding =
@@ -334,6 +366,73 @@ class _Context:
             self.ring_t = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(self.ring, axis=0).T))])
         self.targets: Dict[int, Tuple[int, float, float]] = {}
         self.aware = False
+        # nested line diagrams (T7): outline per inner diagram, discs
+        self.nesting = obst.nesting
+        self.regions: Dict[Hashable, _Region] = {None: _Region(self.hull, self.ring, self.ring_line,
+                                                               self.ring_t if self.ring is not None else None)}
+        if self.nesting is not None:
+            for o, hull in obst.hulls.items():
+                self.regions[o] = _Region.of(hull)
+
+    def region(self, candidate: Candidate) -> '_Region':
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            label
+
+        Returns
+        -------
+        region : _Region
+            outline of the diagram the label's node belongs to (an inner diagram's own outline)
+        '''
+        return self.regions.get(self.layout.obstacles.region(candidate.node_id), self.regions[None])
+
+    def outside_disc(self, candidate: Candidate, P: np.ndarray) -> np.ndarray:
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            label of an inner node
+        P : np.ndarray
+            (n, 2) drawing points
+
+        Returns
+        -------
+        outside : np.ndarray
+            whether the letters' centre lies outside the label's own disc (all False
+            for labels of other nodes)
+        '''
+        o = self.layout.obstacles.region(candidate.node_id)
+        if o is None or not len(P):
+            return np.zeros(len(P), dtype=bool)
+        M = _centres(candidate, P)
+        return ~shapely.contains_xy(self.nesting.discs[o], M[:, 0], M[:, 1])
+
+    def in_foreign_disc(self, candidate: Candidate, P: np.ndarray) -> np.ndarray:
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            label
+        P : np.ndarray
+            (n, 2) drawing points
+
+        Returns
+        -------
+        inside : np.ndarray
+            whether the letters' centre lies in a disc other than the label's own
+            (labels never cross a circle: it is an edge)
+        '''
+        out = np.zeros(len(P), dtype=bool)
+        if self.nesting is None or not len(P):
+            return out
+        own = self.layout.obstacles.region(candidate.node_id)
+        M = _centres(candidate, P)
+        for o, disc in self.nesting.discs.items():
+            if o != own:
+                out |= shapely.contains_xy(disc, M[:, 0], M[:, 1])
+        return out
 
     def room(self, candidate: Candidate, P: np.ndarray, others: Optional[List[Candidate]] = None) -> np.ndarray:
         '''
@@ -361,16 +460,17 @@ class _Context:
             return np.zeros(0)
         cap = BINDER_ROOM_MM / MM_PER_UNIT
         node = np.asarray(candidate.node_pos, dtype=float)
-        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P])], dtype=float)
-        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
+        B = attach_many([candidate.moved(p) for p in P])
+        E = np.array([b.end for b in B], dtype=float)
+        S = np.array([b.start for b in B], dtype=float)
+        lines = shapely.linestrings(np.stack([S, E], axis=1))
         d = np.full(n, cap)
         i, j = self.layout.ink_tree.query(lines, predicate='dwithin', distance=cap)
         if len(i):
             np.minimum.at(d, i, shapely.distance(lines[i], self.layout.ink_tree.geometries[j]))
         for other in others or []:
             d = np.minimum(d, shapely.distance(lines, other.ink))
-        nodes = self.layout.obstacles.node_xy
-        nodes = nodes[np.hypot(*(nodes - node).T) > 1e-9]
+        nodes = self._other_nodes(candidate)
         if len(nodes):
             d = np.minimum(d, shapely.distance(lines[:, None], shapely.points(nodes)[None, :]).min(axis=1) - self.marker)
         if POSITION_EDGE_ROOM:
@@ -428,9 +528,8 @@ class _Context:
         out = np.zeros(len(P), dtype=bool)
         if not len(P):
             return out
-        node = np.asarray(candidate.node_pos, dtype=float)
-        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P])], dtype=float)
-        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
+        B = attach_many([candidate.moved(p) for p in P])
+        lines = shapely.linestrings(np.stack([[b.start for b in B], [b.end for b in B]], axis=1))
         out[self.layout.body_tree.query(lines, predicate='intersects')[0]] = True
         out[self.layout.gap_tree.query(lines, predicate='intersects')[0]] = True
         return out
@@ -462,27 +561,29 @@ class _Context:
         gaps = np.full(n, INSIDE)
         crossings = np.full((n, 2), np.nan)
         ends = np.full((n, 2), np.nan)
-        if self.ring is None or not n:
+        reg = self.region(candidate)
+        if reg.ring is None or not n:
             return gaps, crossings, ends
         x0, y0, x1, y1 = candidate.shape.ink.bounds
-        idx = np.flatnonzero(~shapely.contains_xy(self.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0))
+        idx = np.flatnonzero(~shapely.contains_xy(reg.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0))
         if not len(idx):
             return gaps, crossings, ends
         node = np.asarray(candidate.node_pos, dtype=float)
-        E = np.array([b.end for b in attach_many([candidate.moved(p) for p in P[idx]])], dtype=float)
-        lines = shapely.linestrings(np.stack([np.broadcast_to(node, E.shape), E], axis=1))
-        coords, which = shapely.get_coordinates(shapely.intersection(lines, self.ring_line), return_index=True)
+        B = attach_many([candidate.moved(p) for p in P[idx]])
+        E = np.array([b.end for b in B], dtype=float)
+        lines = shapely.linestrings(np.stack([[b.start for b in B], E], axis=1))
+        coords, which = shapely.get_coordinates(shapely.intersection(lines, reg.ring_line), return_index=True)
         if not len(coords):
             return gaps, crossings, ends
         order = np.lexsort((np.hypot(*(coords - node).T), which))
         coords, which = coords[order], which[order]
         last = np.r_[which[1:] != which[:-1], True]
         k, C = which[last], coords[last]
-        t = shapely.line_locate_point(self.ring_line, shapely.points(C))
-        seg = np.clip(np.searchsorted(self.ring_t, t, side='right') - 1, 0, len(self.ring) - 2)
+        t = shapely.line_locate_point(reg.ring_line, shapely.points(C))
+        seg = np.clip(np.searchsorted(reg.ring_t, t, side='right') - 1, 0, len(reg.ring) - 2)
         at_node = np.hypot(*(C - node).T) < GAP_EPS
         if at_node.any():
-            v = int(np.argmin(np.hypot(*(self.ring[:-1] - node).T)))
+            v = int(np.argmin(np.hypot(*(reg.ring[:-1] - node).T)))
             seg = np.where(at_node, -1 - v, seg)
         gaps[idx[k]] = seg
         crossings[idx[k]] = C
@@ -499,46 +600,51 @@ class _Context:
         placed : Dict[int, Candidate]
             overflow labels at their first positions
         '''
-        groups: Dict[int, List[Tuple[int, np.ndarray]]] = {}
+        groups: Dict[Tuple[Hashable, int], List[Tuple[int, np.ndarray]]] = {}
         for lid, c in placed.items():
             g, _, _ = self.exits(c, np.asarray([c.position], dtype=float))
             if g[0] != INSIDE:
-                groups.setdefault(int(g[0]), []).append((lid, _centres(c, np.asarray([c.position], dtype=float))[0]))
-        for g, members in groups.items():
+                key = (self.layout.obstacles.region(c.node_id), int(g[0]))
+                groups.setdefault(key, []).append((lid, _centres(c, np.asarray([c.position], dtype=float))[0]))
+        for (region, g), members in groups.items():
             n = len(members)
+            reg = self.regions.get(region, self.regions[None])
             if g >= 0:
-                a, b = self.ring[g], self.ring[g + 1]
+                a, b = reg.ring[g], reg.ring[g + 1]
                 length = float(np.hypot(*(b - a)))
                 members.sort(key=lambda m: float(np.dot(m[1] - a, b - a)))
                 for lid, lo, hi in _zones(length, n, GAP_MARGIN_MM / MM_PER_UNIT, [m[0] for m in members]):
                     self.targets[lid] = (g, lo, hi)
             else:
-                v = self.ring[-1 - g]
-                start, span = self._outside_angle(-1 - g)
+                v = reg.ring[-1 - g]
+                start, span = self._outside_angle(-1 - g, reg)
                 members.sort(key=lambda m: (np.arctan2(*(m[1] - v)[::-1]) - start) % (2 * np.pi))
                 for lid, lo, hi in _zones(span, n, np.radians(GAP_MARGIN_DEG), [m[0] for m in members]):
                     self.targets[lid] = (g, start + lo, start + hi)
 
-    def _outside_angle(self, v: int) -> Tuple[float, float]:
+    def _outside_angle(self, v: int, reg: Optional['_Region'] = None) -> Tuple[float, float]:
         '''
         Parameters
         ----------
         v : int
             boundary vertex index
+        reg : Optional[_Region]
+            outline (default: the whole diagram's)
 
         Returns
         -------
         start, span : Tuple[float, float]
             the angle range outside the diagram at the vertex, counterclockwise
         '''
-        m = len(self.ring) - 1
-        p = self.ring[v]
-        a_prev = np.arctan2(*(self.ring[(v - 1) % m] - p)[::-1])
-        a_next = np.arctan2(*(self.ring[(v + 1) % m] - p)[::-1])
+        reg = reg or self.regions[None]
+        m = len(reg.ring) - 1
+        p = reg.ring[v]
+        a_prev = np.arctan2(*(reg.ring[(v - 1) % m] - p)[::-1])
+        a_next = np.arctan2(*(reg.ring[(v + 1) % m] - p)[::-1])
         span = (a_prev - a_next) % (2 * np.pi)
         mid = a_next + span / 2.0
         probe = p + GAP_PROBE * np.array([np.cos(mid), np.sin(mid)])
-        if shapely.contains_xy(self.hull, *probe):
+        if shapely.contains_xy(reg.hull, *probe):
             return a_prev, 2 * np.pi - span
         return a_next, span
 
@@ -562,17 +668,18 @@ class _Context:
         if target is None or not len(P):
             return np.zeros(len(P))
         g, lo, hi = target
+        reg = self.region(candidate)
         gaps, _, _ = self.exits(candidate, P)
         cost = np.full(len(P), GAP_TIER)
         same = gaps == g
         M = _centres(candidate, P[same])
         if g >= 0:
-            a, b = self.ring[g], self.ring[g + 1]
+            a, b = reg.ring[g], reg.ring[g + 1]
             u = (b - a) / np.hypot(*(b - a))
             t = (M - a) @ u
             dev = np.maximum(lo - t, 0.0) + np.maximum(t - hi, 0.0)
         else:
-            v = self.ring[-1 - g]
+            v = reg.ring[-1 - g]
             w = M - v
             ang = np.arctan2(w[:, 1], w[:, 0])
             off = np.minimum((lo - ang) % (2 * np.pi), (ang - hi) % (2 * np.pi))
@@ -663,14 +770,25 @@ class _Context:
         clear = clearance_shape(shape, shape.padding * OVERFLOW_EDGE_CLEARANCE_MM / PADDING_MM)
         hits = self.layout.obstacles.edge_tree.query(translate_many(clear, P), predicate='intersects')
         ok[hits[0]] = False
+        circles = self.layout.obstacles.circle_tree
+        if circles is not None:
+            idx = np.flatnonzero(ok)
+            hits = circles.query(translate_many(shape.pad, P[idx]), predicate='dwithin', distance=CIRCLE_HALF_WIDTH)
+            ok[idx[hits[0]]] = False
         idx = np.flatnonzero(ok)
         if len(idx) and self.spacers:
             hits = self.spacer_tree.query(translate_many(shape.spacer, P[idx]), predicate='intersects')
             ok[idx[hits[0]]] = False
+        if self.nesting is not None:
+            idx = np.flatnonzero(ok)
+            ok[idx[self.in_foreign_disc(candidate, P[idx])]] = False
         idx = np.flatnonzero(ok)
         if len(idx):
             nodes = self.layout.obstacles.node_xy
-            own = np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) <= 1e-9
+            if self.nesting is None:
+                own = np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) <= 1e-9
+            else:
+                own = np.array([n == candidate.node_id for n in self.layout.obstacles.node_ids], dtype=bool)
             for mask, keep in ((own, self.keep), (~own, FOREIGN_NODE_MM / MM_PER_UNIT)):
                 if not mask.any() or not len(idx):
                     continue
@@ -710,14 +828,18 @@ class _Context:
         x0, y0, x1, y1 = shape.ink.bounds
         tier = np.zeros(len(P))
         off = self.marker if self.cfg.marker_half_plane != 'off' else 0.0
+        if candidate.disc > 0:
+            # a disc (T7): above its top / below its bottom
+            off = candidate.disc
         if candidate.label_type == LabelType.INTENT:
             tier = (P[:, 1] + y0 < node[1] + off - 1e-9).astype(float)
         elif candidate.label_type == LabelType.EXTENT:
             tier = (P[:, 1] + y1 > node[1] - off + 1e-9).astype(float)
         close = shapely.distance(shape.ink, shapely.points(node - P)) * MM_PER_UNIT
+        if candidate.disc > 0:
+            close = np.maximum(close - candidate.disc * MM_PER_UNIT, 0.0)
         segs = np.concatenate([self.segs] + [_hull_segments(o) for o in others or []])
-        nodes = self.layout.obstacles.node_xy
-        nodes = nodes[np.hypot(*(nodes - node).T) > 1e-9]
+        nodes = self._other_nodes(candidate)
         origins, dirs, sides = _balance_rays(x0, y0, x1, y1)
         balance = np.empty(len(P))
         for s in range(0, len(P), RAY_CHUNK):
@@ -729,10 +851,34 @@ class _Context:
         cost = close + self.cfg.w_overflow_balance * balance + W_BINDER_ROOM * (BINDER_ROOM_MM - room) ** 2 / BINDER_ROOM_MM
         if self.aware:
             cost = cost + BLOCKED_MM * self.blocked(candidate, P)
-        if self.hull is not None:
-            inside = shapely.contains_xy(self.hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0)
+        hull = self.region(candidate).hull
+        if hull is not None:
+            inside = shapely.contains_xy(hull, P[:, 0] + (x0 + x1) / 2.0, P[:, 1] + (y0 + y1) / 2.0)
             cost = cost + inside * self.cfg.overflow_inside_mm
+        if self.nesting is not None:
+            # inner labels inside their own disc first, but the half plane before that (T7)
+            tier = tier + DISC_TIER * self.outside_disc(candidate, P)
         return tier * TIER + cost + self.gap_cost(candidate, P)
+
+    def _other_nodes(self, candidate: Candidate) -> np.ndarray:
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            label
+
+        Returns
+        -------
+        nodes : np.ndarray
+            (n, 2) node markers other than the label's own (for an outer node of a
+            nested diagram also not those of its inner diagram)
+        '''
+        nodes = self.layout.obstacles.node_xy
+        keep = np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) > 1e-9
+        if candidate.disc > 0:
+            keep &= np.array([self.layout.obstacles.region(n) != candidate.node_id
+                              for n in self.layout.obstacles.node_ids], dtype=bool)
+        return nodes[keep]
 
     def refine(self, candidate: Candidate, others: List[Candidate], radius_mm: float, step_mm: float) -> Tuple[float, float]:
         '''
@@ -887,6 +1033,14 @@ def _ray(O: np.ndarray, D: np.ndarray, segs: np.ndarray, nodes: np.ndarray, mark
     '''
     cap = BALANCE_CAP_MM / MM_PER_UNIT
     free = np.full(O.shape[:2], cap)
+    # only obstacles within reach of the origins can be hit before the cap (exact)
+    reach = cap * float(np.hypot(*D.T).max()) if len(D) else 0.0
+    lo, hi = O.reshape(-1, 2).min(axis=0) - reach, O.reshape(-1, 2).max(axis=0) + reach
+    if len(segs):
+        near = (np.minimum(segs[:, 0], segs[:, 1]) <= hi).all(axis=1) & (np.maximum(segs[:, 0], segs[:, 1]) >= lo).all(axis=1)
+        segs = segs[near]
+    if len(nodes):
+        nodes = nodes[((nodes >= lo - marker) & (nodes <= hi + marker)).all(axis=1)]
     if len(segs):
         A = segs[:, 0]
         E = segs[:, 1] - A

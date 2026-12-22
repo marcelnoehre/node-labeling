@@ -36,6 +36,9 @@ class Candidate:
         whether the label is attached by a binder instead of touching its node
     binder : Optional[Binder]
         binder from the node to the attachment point (placed overflow labels only)
+    disc : float
+        disc radius of the node (outer node of a nested diagram, T7), 0 for a node
+        drawn as a marker; a binder of such a node starts on its circle
     '''
     label_id: int
     node_id: Hashable
@@ -46,6 +49,7 @@ class Candidate:
     position: Tuple[float, float]
     overflow: bool = False
     binder: Optional[Binder] = None
+    disc: float = 0.0
 
     @cached_property
     def ink(self) -> BaseGeometry:

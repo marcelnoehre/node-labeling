@@ -7,7 +7,7 @@ import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from shapely.geometry.base import BaseGeometry
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from node_labeling.utils.constants import (
     CMAP, COLORBAR_WIDTH_IN, DPI, FIGURE_PADDING_MM, LINE_WIDTH, MM_PER_UNIT, NODE_SIZE, V2_BINDER_DOT_SIZE
@@ -15,12 +15,15 @@ from node_labeling.utils.constants import (
 from node_labeling.models.label_type import LabelType
 from node_labeling.v2.label.sliding import SlidingLabel
 from node_labeling.v2.models.candidate import Candidate
+from node_labeling.v2.nested import Nesting
 
 TYPE_COLORS = {LabelType.GENERAL: 'tab:green', LabelType.EXTENT: 'tab:blue', LabelType.INTENT: 'tab:purple'}
 OVERFLOW_COLOR = 'tab:orange'
 UNPLACED_COLOR = 'tab:red'
 BINDER_STYLE = dict(color='#94a3b8', linewidth=0.6, linestyle='solid', alpha=1.0, capstyle='round')
 ANCHOR_STYLE = dict(shape='dot', color='#64748b', edgewidth=0.0, alpha=1.0)
+DISC_STYLE = dict(facecolor='#ececec', edgecolor='black')
+FILLED_COLOR = 'black'
 
 def _color(candidate: Candidate) -> str:
     '''
@@ -57,7 +60,8 @@ def _rings(geom: BaseGeometry) -> List[np.ndarray]:
 def _content_bounds(
         G: nx.Graph,
         candidates: List[Candidate],
-        dev: bool
+        dev: bool,
+        nesting: Optional[Nesting] = None
 ) -> Tuple[float, float, float, float]:
     '''
     Bounds of everything that is drawn: nodes (with their marker), letters (dev:
@@ -71,6 +75,8 @@ def _content_bounds(
         all drawn labels and grid positions
     dev : bool
         wether the pad and exp shapes are drawn as well
+    nesting : Optional[Nesting]
+        discs of a nested line diagram
 
     Returns
     -------
@@ -83,6 +89,11 @@ def _content_bounds(
         x, y = data['pos']
         xs += [x - marker_radius, x + marker_radius]
         ys += [y - marker_radius, y + marker_radius]
+    if nesting is not None:
+        r = nesting.radius + LINE_WIDTH / 2.0 * 25.4 / 72.0 / MM_PER_UNIT
+        for x, y in nesting.centers.values():
+            xs += [x - r, x + r]
+            ys += [y - r, y + r]
 
     for candidate in candidates:
         x0, y0, x1, y1 = (candidate.exp if dev else candidate.ink).bounds
@@ -239,7 +250,9 @@ def plot_graph(
         # grid positions of the exterior labels
         grid_candidates: Dict[int, List[Tuple[Candidate, float]]] = {},
         # sliders
-        sliders: List[SlidingLabel] = []
+        sliders: List[SlidingLabel] = [],
+        # nested line diagrams
+        nesting: Optional[Nesting] = None
 ) -> None:
     '''
     Draw the graph and save to a PDF.
@@ -274,10 +287,13 @@ def plot_graph(
         grid positions of the exterior labels (drawn as points)
     sliders : List[SlidingLabel]
         sliders with feasible sets to draw
+    nesting : Optional[Nesting]
+        nested line diagram (T7): outer nodes drawn as discs (`DISC_STYLE`) with the outer
+        edges between them, inner nodes filled (`FILLED_COLOR`) or hollow
     '''
     dev = colored_label_candidates
     drawn = list(label_candidates.values()) + list(overflow_candidates.values())
-    min_x, min_y, max_x, max_y = _content_bounds(G, drawn, dev)
+    min_x, min_y, max_x, max_y = _content_bounds(G, drawn, dev, nesting)
     grid_pts = np.array([c.position for cands in grid_candidates.values() for c, _ in cands]).reshape(-1, 2)
     slider_pts = np.vstack([L.slider.positions(np.linspace(0, L.slider.length, 50)) + [0, L.slider.split_y]
                             for L in sliders]) if sliders else np.empty((0, 2))
@@ -299,13 +315,19 @@ def plot_graph(
     ##### vertices #####
     for nid in nodes:
         x, y = G.nodes[nid]['pos']
-        ax.scatter(x, y, facecolor='white', edgecolor='black', linewidth=LINE_WIDTH, s=NODE_SIZE, zorder=100)
+        if nesting is not None and nid in nesting.centers:
+            ax.add_patch(mpatches.Circle((x, y), nesting.radius, linewidth=LINE_WIDTH, zorder=2.5, **DISC_STYLE))
+            continue
+        face = FILLED_COLOR if nesting is not None and nesting.filled.get(nid, False) else 'white'
+        ax.scatter(x, y, facecolor=face, edgecolor='black', linewidth=LINE_WIDTH, s=NODE_SIZE, zorder=100)
 
     ##### edges #####
     for i, j in edges:
         x0, y0 = G.nodes[i]['pos']
         x1, y1 = G.nodes[j]['pos']
-        ax.plot([x0, x1], [y0, y1], color='black', linewidth=LINE_WIDTH, zorder=2)
+        # outer edges run from centre to centre under the opaque discs (drawn as clipped at the circles)
+        outer = nesting is not None and i in nesting.centers
+        ax.plot([x0, x1], [y0, y1], color='black', linewidth=LINE_WIDTH, zorder=2 if outer or nesting is None else 3)
 
     ##### intersections #####
     if show_intersections:

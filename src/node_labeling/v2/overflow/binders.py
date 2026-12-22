@@ -62,7 +62,12 @@ class Layout:
     dual : Dict[int, Set[int]]
         faces sharing an edge (-1 = outer face)
     faces_of : Dict[Hashable, Set[int]]
-        faces around every node
+        faces around every node (an outer node of a nested diagram: the faces
+        outside its circle that touch it)
+    disc_ids : List[Hashable]
+        outer nodes of a nested diagram (T7), in the order of `disc_tree`
+    disc_tree : STRtree
+        index over their discs (empty for a plain diagram)
     '''
     G: nx.Graph
     obstacles: Obstacles
@@ -74,6 +79,8 @@ class Layout:
     face_tree: STRtree
     dual: Dict[int, Set[int]]
     faces_of: Dict[Hashable, Set[int]]
+    disc_ids: List[Hashable] = field(default_factory=list)
+    disc_tree: STRtree = field(default_factory=lambda: STRtree([]))
     _crossings: Dict[Tuple[Hashable, int], int] = field(default_factory=dict)
 
     @classmethod
@@ -101,7 +108,7 @@ class Layout:
         inks = [c.ink for c in direct]
         pads = [c.pad for c in direct]
         bodies = [c.body for c in direct]
-        gaps = [g for g in map(node_gap, direct) if g is not None] if GAP_CLEAR else []
+        gaps = [g for g in (node_gap(c, obstacles.radius(c.node_id)) for c in direct) if g is not None] if GAP_CLEAR else []
         shapely.prepare(inks + pads + bodies)
         polys = []
         for face in bounded_faces:
@@ -120,8 +127,49 @@ class Layout:
             fs = fs if len(fs) > 1 else fs + [-1]
             for a in fs:
                 dual[a].update(b for b in fs if b != a)
+        nesting = obstacles.nesting
+        disc_ids, discs = [], []
+        if nesting is not None:
+            # an outer node starts in the faces outside its circle that touch it
+            inside = {}
+            for f, poly in enumerate(polys):
+                pt = poly.representative_point()
+                for o, disc in nesting.discs.items():
+                    if disc.contains(pt):
+                        inside[f] = o
+                        break
+            for n, data in G.nodes(data=True):
+                o = data.get('owner')
+                if o is not None:
+                    faces_of[o] |= {f for f in faces_of[n] if inside.get(f) != o}
+            disc_ids = list(nesting.discs)
+            discs = [nesting.discs[o] for o in disc_ids]
+            shapely.prepare(discs)
         return cls(G, obstacles, direct, STRtree(inks), STRtree(pads), STRtree(bodies), STRtree(gaps), STRtree(polys),
-                   dual, faces_of)
+                   dual, faces_of, disc_ids, STRtree(discs))
+
+    def foreign_discs(self, candidate: Candidate, geom) -> int:
+        '''
+        Parameters
+        ----------
+        candidate : Candidate
+            label
+        geom : BaseGeometry
+            binder line or label geometry
+
+        Returns
+        -------
+        count : int
+            discs the geometry enters other than the disc an inner node lies in
+            (a label of a disc: also its own, the binder only touches its circle);
+            0 for a plain diagram
+        '''
+        if not self.disc_ids:
+            return 0
+        own = {self.obstacles.region(candidate.node_id)} - {None}
+        hits = self.disc_tree.query(geom, predicate='intersects')
+        return sum(1 for h in hits if self.disc_ids[h] not in own
+                   and not self.disc_tree.geometries[h].exterior.touches(geom))
 
     def min_crossings(self, node_id: Hashable, point: Tuple[float, float]) -> int:
         '''
@@ -190,7 +238,7 @@ def node_keep(node: Tuple[float, float], xy: np.ndarray) -> np.ndarray:
     own = np.hypot(*(np.asarray(xy, dtype=float) - np.asarray(node, dtype=float)).T)
     return np.minimum(NODE_RADIUS, own - NODE_KEEP_EPS)
 
-def node_gap(candidate: Candidate) -> Optional[LineString]:
+def node_gap(candidate: Candidate, radius: float = MARKER_RADIUS) -> Optional[LineString]:
     '''
     Gap between a label at its node and the node (T13.11): the shortest line
     from the node centre to the letters, outside the node marker. A binder that
@@ -200,6 +248,8 @@ def node_gap(candidate: Candidate) -> Optional[LineString]:
     ----------
     candidate : Candidate
         label at its node
+    radius : float
+        drawn radius of the node (marker, or the disc of an outer node)
 
     Returns
     -------
@@ -209,9 +259,36 @@ def node_gap(candidate: Candidate) -> Optional[LineString]:
     node = np.asarray(candidate.node_pos, dtype=float)
     near = np.asarray(shapely.shortest_line(Point(node), candidate.ink).coords[-1], dtype=float)
     d = float(np.hypot(*(near - node)))
-    if d <= MARKER_RADIUS:
+    if d <= radius:
         return None
-    return LineString([node + (near - node) * (MARKER_RADIUS / d), near])
+    return LineString([node + (near - node) * (radius / d), near])
+
+def origin(candidate: Candidate, toward) -> Tuple[float, float]:
+    '''
+    Start of a binder: the node, or for a node drawn as a disc (outer node of a
+    nested diagram) the point of its circle towards `toward`.
+
+    Parameters
+    ----------
+    candidate : Candidate
+        overflow label
+    toward : array-like
+        point the binder heads for
+
+    Returns
+    -------
+    start : Tuple[float, float]
+        start point
+    '''
+    if candidate.disc <= 0:
+        return candidate.node_pos
+    node = np.asarray(candidate.node_pos, dtype=float)
+    d = np.asarray(toward, dtype=float) - node
+    n = float(np.hypot(*d))
+    if n <= 1e-12:
+        return candidate.node_pos
+    p = node + d * (candidate.disc / n)
+    return float(p[0]), float(p[1])
 
 def attach(candidate: Candidate) -> Binder:
     '''
@@ -231,7 +308,7 @@ def attach(candidate: Candidate) -> Binder:
     node = Point(candidate.node_pos)
     ring = candidate.dot_ring.exterior
     a = ring.interpolate(ring.project(node))
-    return Binder(start=candidate.node_pos, end=(a.x, a.y))
+    return Binder(start=origin(candidate, (a.x, a.y)), end=(a.x, a.y))
 
 def attach_many(candidates: List[Candidate]) -> List[Binder]:
     '''
@@ -254,7 +331,7 @@ def attach_many(candidates: List[Candidate]) -> List[Binder]:
     q = np.asarray(candidates[0].node_pos) - pos
     lines = shapely.shortest_line(shape.dot_ring.exterior, shapely.points(q))
     ends = shapely.get_coordinates(lines).reshape(-1, 2, 2)[:, 0] + pos
-    return [Binder(start=c.node_pos, end=(float(x), float(y))) for c, (x, y) in zip(candidates, ends)]
+    return [Binder(start=origin(c, (x, y)), end=(float(x), float(y))) for c, (x, y) in zip(candidates, ends)]
 
 def alternatives(candidate: Candidate, samples: int = ATTACH_SAMPLES) -> List[Binder]:
     '''
@@ -284,7 +361,7 @@ def alternatives(candidate: Candidate, samples: int = ATTACH_SAMPLES) -> List[Bi
     stubs = shapely.linestrings(np.stack([np.repeat(node[None], len(pts), 0), pts - d / n[:, None] * OWN_EPS], axis=1))
     ok = ~shapely.intersects(stubs, candidate.dot_ring)
     order = np.argsort(n, kind='stable')
-    return [attach(candidate)] + [Binder(start=candidate.node_pos, end=(float(x), float(y))) for x, y in pts[order][ok[order]]]
+    return [attach(candidate)] + [Binder(start=origin(candidate, (x, y)), end=(float(x), float(y))) for x, y in pts[order][ok[order]]]
 
 @dataclass(frozen=True)
 class Conflicts:
@@ -409,6 +486,7 @@ def conflicts(
         hard += end.distance(LineString([layout.node_pos(a), layout.node_pos(b)])) < NODE_RADIUS
 
     hard += _dot_fault(layout, lid, candidate, binder, overflow)
+    hard += layout.foreign_discs(candidate, line)
     if not binder.straight:
         hard += _curve_faults(layout, candidate, binder)
     edge_cross = len(obst.edge_tree.query(line, predicate='crosses'))
@@ -563,6 +641,7 @@ def curve(candidate: Candidate, alpha: float, beta: float, end: Optional[np.ndar
     ring = candidate.dot_ring.exterior
 
     def controls(p3: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        p0 = np.asarray(origin(candidate, p3), dtype=float)
         chord = p3 - p0
         length = np.linalg.norm(chord)
         u = chord / length if length > 0 else np.array([1.0, 0.0])
@@ -576,7 +655,7 @@ def curve(candidate: Candidate, alpha: float, beta: float, end: Optional[np.ndar
     else:
         p3 = np.asarray(end, dtype=float)
     p1, p2 = controls(p3)
-    return Binder(start=candidate.node_pos, end=(float(p3[0]), float(p3[1])),
+    return Binder(start=origin(candidate, p3), end=(float(p3[0]), float(p3[1])),
                   controls=((float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))))
 
 def curve_angles(binder: Binder) -> Tuple[float, float]:
@@ -793,7 +872,10 @@ def binder_room(layout: Layout, lid: int, candidate: Candidate, binder: Binder, 
         if o_lid != lid and other.binder is not None:
             d = min(d, line.distance(other.ink))
     nodes = layout.obstacles.node_xy
-    nodes = nodes[np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) > OWN_EPS]
+    keep = np.hypot(*(nodes - np.asarray(candidate.node_pos)).T) > OWN_EPS
+    if candidate.disc > 0:
+        keep &= np.array([layout.obstacles.region(n) != candidate.node_id for n in layout.obstacles.node_ids], dtype=bool)
+    nodes = nodes[keep]
     if len(nodes):
         d = min(d, float(shapely.distance(line, shapely.points(nodes)).min()) - MARKER_RADIUS)
     if edges:
@@ -916,7 +998,7 @@ def _roomier(
         d = port - node
         n = float(np.hypot(*d))
         if n > OWN_EPS and not LineString([node, port - d / n * OWN_EPS]).intersects(candidate.dot_ring):
-            options.append(Binder(start=candidate.node_pos, end=(float(port[0]), float(port[1]))))
+            options.append(Binder(start=origin(candidate, port), end=(float(port[0]), float(port[1]))))
     if cfg.curved_binders:
         for b in np.arange(BEND_STEP, ROOM_MAX_BEND + 1e-9, BEND_STEP):
             for side in (1, -1):

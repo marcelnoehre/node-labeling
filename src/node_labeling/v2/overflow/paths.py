@@ -2,7 +2,7 @@ import math
 import numpy as np
 import shapely
 
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Hashable, List, Optional, Tuple
 
 from scipy import ndimage
 from scipy.sparse import csr_matrix
@@ -63,9 +63,12 @@ class PathGrid:
         overflow labels; those with a binder (other than `lid`) are obstacles
     bounds : Tuple[float, float, float, float]
         grid area (normalized units)
+    region : Optional[Hashable]
+        nested line diagrams: the outer node whose disc the path may cross (that of
+        an inner node's label); every other disc is blocked
     '''
     def __init__(self, layout: Layout, lid: int, node: Tuple[float, float], result: Dict[int, Candidate],
-                 bounds: Tuple[float, float, float, float]):
+                 bounds: Tuple[float, float, float, float], region: Optional[Hashable] = None):
         h = PATH_STEP_MM / MM_PER_UNIT
         x0, y0, x1, y1 = bounds
         self.h, self.x0, self.y0 = h, x0, y0
@@ -83,6 +86,8 @@ class PathGrid:
         grow = h * math.sqrt(0.5)
         geoms = [c.body for c in layout.direct] + list(layout.gap_tree.geometries)
         geoms += [c.body for c in placed] + [c.binder.line for c in placed]
+        # nested line diagrams (T7): no path through a disc other than the own one
+        geoms += [d for o, d in zip(layout.disc_ids, layout.disc_tree.geometries) if o != region]
         for g in geoms:
             self._fill(blocked, shapely.buffer(g, grow))
         self.src = self.cell(node)
@@ -350,6 +355,8 @@ def place_routed(
     candidate : Optional[Candidate]
         label with position and routed (or straight) binder, None if nothing fits
     '''
+    if rows[0].disc > 0:
+        return None  # labels of an outer node of a nested diagram (T7): not routed
     placed = [c for o, c in result.items() if o != lid and c.binder is not None]
     lines = [c.binder.line for c in placed]
     radius = PATH_RADIUS * cfg.overflow_radius_mm
@@ -373,7 +380,7 @@ def place_routed(
             off = np.asarray(candidate.position, dtype=float)
             boxes += [P.min(axis=0) + (x0, y0) - off, P.max(axis=0) + (x1, y1) - off]
     lo, hi = np.min(boxes, axis=0) - margin, np.max(boxes, axis=0) + margin
-    grid = PathGrid(layout, lid, tuple(node), result, (lo[0], lo[1], hi[0], hi[1]))
+    grid = PathGrid(layout, lid, tuple(node), result, (lo[0], lo[1], hi[0], hi[1]), layout.obstacles.region(rows[0].node_id))
 
     best: Optional[Tuple[float, Candidate]] = None
     for i, (candidate, (P, key)) in enumerate(zip(rows, found)):

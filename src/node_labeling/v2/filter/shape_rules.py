@@ -11,29 +11,38 @@ from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 
 from node_labeling.models.label_type import LabelType
-from node_labeling.utils.constants import OUTER_NODE_DIST, SHAPE_TOLERANCE_MM, MM_PER_UNIT
+from node_labeling.utils.constants import LINE_WIDTH, NODE_SIZE, OUTER_NODE_DIST, SHAPE_TOLERANCE_MM, MM_PER_UNIT
 from node_labeling.utils.graph_lattice import GraphLattice
 from node_labeling.v2.label.slider import Slider
 from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.utils.shapes import translate_many
 
 NEIGHBOR_EPS: float = 1e-6
+MARKER_RADIUS: float = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0 / MM_PER_UNIT
+CIRCLE_HALF_WIDTH: float = LINE_WIDTH / 2.0 * 25.4 / 72.0 / MM_PER_UNIT
 
 @dataclass
 class Obstacles:
     '''
     Fixed obstacles of the diagram (normalized units).
 
+    Nested line diagrams (T7, `nesting`): an outer node is a disc, not a point.
+    Its circle is part of the edges (so labels stay inside or outside it), it is
+    not in `node_ids` (point nodes only), and an edge on its circle or ending
+    there (a clipped outer edge) counts as an edge at that node (`edge_ends`).
+    Inner nodes have their inner diagram's outline as hull (`hull_of`).
+
     Attributes
     ----------
     edges : np.ndarray
         edges of the planarized graph (LineStrings)
     edge_ends : List[Tuple[Hashable, Hashable]]
-        end nodes of every edge, in the order of `edges`
+        end nodes of every edge, in the order of `edges` (a circle node stands for
+        its outer node)
     edge_tree : STRtree
         spatial index over `edges`
     node_ids : List[Hashable]
-        lattice nodes
+        lattice nodes drawn as markers (all but the outer nodes of a nested diagram)
     node_xy : np.ndarray
         (n, 2) lattice node positions, in the order of `node_ids`
     hull : Optional[Polygon]
@@ -41,6 +50,13 @@ class Obstacles:
     neighbors : Dict[Hashable, np.ndarray]
         positions of the lattice neighbors (parents and children, or the adjacent
         nodes of an undirected graph) of every node
+    nesting : Optional[Nesting]
+        discs of a nested line diagram, None for a plain one
+    hulls : Dict[Hashable, Optional[Polygon]]
+        per outer node the outline of its inner diagram (prepared)
+    circle_tree : Optional[STRtree]
+        index over the circles of a nested diagram: a label's pad stays off them
+        (`LabelRules._edge_hits`), not only its letters with the edge clearance
     '''
     edges: np.ndarray
     edge_ends: List[Tuple[Hashable, Hashable]]
@@ -49,8 +65,69 @@ class Obstacles:
     node_xy: np.ndarray
     hull: Optional[Polygon]
     neighbors: Dict[Hashable, np.ndarray]
+    nesting: Optional[object] = None
+    hulls: Dict[Hashable, Optional[Polygon]] = None
+    circle_tree: Optional[STRtree] = None
 
-def build_obstacles(G: nx.Graph, lattice: GraphLattice, alpha_shape: List[int]) -> Obstacles:
+    def disc(self, nid: Hashable) -> float:
+        '''
+        Parameters
+        ----------
+        nid : Hashable
+            node
+
+        Returns
+        -------
+        radius : float
+            disc radius of an outer node of a nested diagram, else 0
+        '''
+        return self.nesting.disc_of(nid) if self.nesting is not None else 0.0
+
+    def radius(self, nid: Hashable) -> float:
+        '''
+        Parameters
+        ----------
+        nid : Hashable
+            node
+
+        Returns
+        -------
+        radius : float
+            drawn radius of the node: its disc, else the marker
+        '''
+        r = self.disc(nid)
+        return r if r > 0 else MARKER_RADIUS
+
+    def region(self, nid: Hashable) -> Optional[Hashable]:
+        '''
+        Parameters
+        ----------
+        nid : Hashable
+            node
+
+        Returns
+        -------
+        region : Optional[Hashable]
+            outer node an inner node lies in, None otherwise
+        '''
+        return self.nesting.region(nid) if self.nesting is not None else None
+
+    def hull_of(self, nid: Hashable) -> Optional[Polygon]:
+        '''
+        Parameters
+        ----------
+        nid : Hashable
+            node
+
+        Returns
+        -------
+        hull : Optional[Polygon]
+            outline of the (inner) diagram the node belongs to
+        '''
+        region = self.region(nid)
+        return self.hull if region is None else self.hulls.get(region)
+
+def build_obstacles(G: nx.Graph, lattice: GraphLattice, alpha_shape: List[int], nesting=None) -> Obstacles:
     '''
     Parameters
     ----------
@@ -60,15 +137,19 @@ def build_obstacles(G: nx.Graph, lattice: GraphLattice, alpha_shape: List[int]) 
         lattice structure
     alpha_shape : List[int]
         boundary walk of the alpha shape
+    nesting : Optional[Nesting]
+        discs of a nested line diagram (T7)
 
     Returns
     -------
     obstacles : Obstacles
         edges, nodes, hull and neighbors
     '''
-    edge_ends = list(G.edges())
-    edges = np.array([LineString([G.nodes[u]['pos'], G.nodes[v]['pos']]) for u, v in edge_ends], dtype=object)
-    node_ids = list(lattice.nodes)
+    raw_ends = list(G.edges())
+    edges = np.array([LineString([G.nodes[u]['pos'], G.nodes[v]['pos']]) for u, v in raw_ends], dtype=object)
+    owner = lambda n: G.nodes[n].get('owner', n)
+    edge_ends = [(owner(u), owner(v)) for u, v in raw_ends] if nesting is not None else raw_ends
+    node_ids = [n for n in lattice.nodes if nesting is None or n not in nesting.centers]
     node_xy = np.array([G.nodes[n]['pos'] for n in node_ids], dtype=float).reshape(-1, 2)
 
     hull = None
@@ -82,9 +163,19 @@ def build_obstacles(G: nx.Graph, lattice: GraphLattice, alpha_shape: List[int]) 
 
     neighbors = {
         n: np.array([G.nodes[m]['pos'] for m in lattice.neighbors(n)], dtype=float).reshape(-1, 2)
-        for n in node_ids
+        for n in lattice.nodes
     }
-    return Obstacles(edges, edge_ends, STRtree(edges), node_ids, node_xy, hull, neighbors)
+    hulls = {}
+    if nesting is not None:
+        for o, h in nesting.inner_hulls.items():
+            if h is not None:
+                h = h if h.is_valid else h.buffer(0)
+                shapely.prepare(h)
+            hulls[o] = h
+    circle_tree = None
+    if nesting is not None:
+        circle_tree = STRtree([d.exterior for d in nesting.discs.values()])
+    return Obstacles(edges, edge_ends, STRtree(edges), node_ids, node_xy, hull, neighbors, nesting, hulls, circle_tree)
 
 class LabelRules:
     '''
@@ -132,8 +223,9 @@ class LabelRules:
         self.slider = slider
         self.ink_clear = clearance_shape(shape, edge_clearance)
         self.separation = separation
-        hull = obstacles.hull
-        self.outer = hull is not None and Point(slider.node).distance(hull.boundary) <= OUTER_NODE_DIST
+        self.disc = obstacles.disc(node_id)
+        self.hull = hull = obstacles.hull_of(node_id)
+        self.outer = hull is not None and Point(slider.node).distance(hull.boundary) - self.disc <= OUTER_NODE_DIST
         others = np.array([n != node_id for n in obstacles.node_ids], dtype=bool)
         self.other_xy = obstacles.node_xy[others]
         nb = obstacles.neighbors.get(node_id, np.empty((0, 2)))
@@ -173,7 +265,7 @@ class LabelRules:
         if self.outer:
             idx = np.flatnonzero(ok)
             if len(idx):
-                ok[idx] = ~shapely.intersects(translate_many(self.shape.ink, positions[idx]), self.obstacles.hull)
+                ok[idx] = ~shapely.intersects(translate_many(self.shape.ink, positions[idx]), self.hull)
         return ok
 
     def neighbor_ok(self, t: np.ndarray, positions: np.ndarray) -> np.ndarray:
@@ -229,6 +321,10 @@ class LabelRules:
         hits = np.zeros(len(positions), dtype=bool)
         found = self.obstacles.edge_tree.query(translate_many(self.ink_clear, positions), predicate='intersects')
         hits[found[0]] = True
+        if self.obstacles.circle_tree is not None:
+            found = self.obstacles.circle_tree.query(translate_many(self.shape.pad, positions), predicate='dwithin',
+                                                     distance=CIRCLE_HALF_WIDTH)
+            hits[found[0]] = True
         return hits
 
     def _separated(self, positions: np.ndarray) -> np.ndarray:
@@ -238,6 +334,12 @@ class LabelRules:
         '''
         hits = np.zeros(len(positions), dtype=bool)
         lines = shapely.shortest_line(shapely.points(self.node), translate_many(self.shape.ink, positions))
+        if self.disc > 0:
+            # from the circle on (the inner diagram lies between the centre and the circle)
+            ends = shapely.get_coordinates(lines).reshape(-1, 2, 2)[:, 1]
+            d = np.maximum(np.hypot(*(ends - self.node).T), 1e-12)
+            start = self.node + (ends - self.node) * (np.minimum(self.disc, d) / d)[:, None]
+            lines = shapely.linestrings(np.stack([start, ends], axis=1))
         i, j = self.obstacles.edge_tree.query(lines, predicate='intersects')
         if len(i):
             other = np.array([self.node_id not in self.obstacles.edge_ends[e] for e in j], dtype=bool)

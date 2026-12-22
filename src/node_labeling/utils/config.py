@@ -73,3 +73,5 @@ class Config:
     overflow_inside_mm: float = 2.0     # cost of a position inside the diagram (mm)
     fallback_moves: int = 3             # most blocking overflow labels moved for a label without position (0: none)
     routed_binders: bool = True         # last fallback: binders found by path finding through the diagram (version 2)
+    # nested line diagrams (version 2)
+    nested_node_mm: float = 10.0        # distance of the two closest inner nodes of one outer node (mm), sets the scale

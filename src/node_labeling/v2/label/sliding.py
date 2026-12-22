@@ -30,6 +30,7 @@ TIE_CLEARANCE: float = 1.0
 LAYER_REACH: float = 1.0
 TRACK_RUNS: int = 1_000_000
 MARKER_MM: float = (np.sqrt(NODE_SIZE) / 2.0 + LINE_WIDTH / 2.0) * 25.4 / 72.0
+DISC_GAP_MM: float = LINE_WIDTH / 2.0 * 25.4 / 72.0 + 0.1
 ASSOCIATION_REACH_MM: float = 3.0
 OUTLINE_FALLBACK: bool = True
 TRADE_OFF: bool = True
@@ -86,6 +87,8 @@ class SlidingLabel:
         with `Config.marker_half_plane` 'prefer' and a layer line: the split line
         counted from the marker's top / bottom (`split_line`); outline positions
         that keep it rank before those that do not (`_samples`)
+    disc : float
+        disc radius of an outer node of a nested diagram (T7), 0 otherwise
     '''
     label_id: int
     node_id: Hashable
@@ -98,6 +101,7 @@ class SlidingLabel:
     layer: Optional[Track] = None
     beside: Optional[IntervalSet] = None
     clear_split: Optional[float] = None
+    disc: float = 0.0
 
 def collect_labels(lattice: GraphLattice, cfg: Config) -> List[Tuple[int, Hashable, LabelType, str]]:
     '''
@@ -180,7 +184,9 @@ def prepare_labels(
     keeps the center rule as the hard limit, but positions clear of the marker
     rank first (right after the association, `SlidingLabel.clear_split`): layer
     line, then the outline above / below the marker, beside the node last.
-    `cfg.edge_separation` adds the separation rule (`LabelRules`).
+    `cfg.edge_separation` adds the separation rule (`LabelRules`). A disc of a
+    nested diagram (T7) always counts the share from its top / bottom (as with
+    'hard'): its center is far from where its labels sit.
 
     Parameters
     ----------
@@ -270,9 +276,12 @@ def _layer_key(G: nx.Graph, nid: Hashable, label_type: LabelType) -> Tuple[Label
     Returns
     -------
     key : Tuple[LabelType, float]
-        layer of the label: its type and the height of its node
+        layer of the label: its type and the height of its node (inner nodes of a
+        nested diagram also their outer node: layers per inner diagram)
     '''
-    return (label_type, round(float(G.nodes[nid]['pos'][1]), 6))
+    region = G.nodes[nid].get('region')
+    return (label_type, round(float(G.nodes[nid]['pos'][1]), 6)) if region is None else \
+        (label_type, round(float(G.nodes[nid]['pos'][1]), 6), region)
 
 def _layer_depth(
         G: nx.Graph,
@@ -348,11 +357,17 @@ def _sliding_label(
     '''
     step, tol = SLIDER_STEP_MM / MM_PER_UNIT, SLIDER_TOL_MM / MM_PER_UNIT
     node = G.nodes[nid]['pos']
-    node_radius = max(0.0, (MARKER_MM + NODE_GAP_MM) / MM_PER_UNIT - shape.padding)
+    disc = obstacles.disc(nid)
+    marker = disc if disc > 0 else MARKER_MM / MM_PER_UNIT
+    if disc > 0:
+        # a disc (T7): the whole pad stays off its circle (`Obstacles.circle_tree`)
+        node_radius = disc + DISC_GAP_MM / MM_PER_UNIT
+    else:
+        node_radius = max(0.0, (MARKER_MM + NODE_GAP_MM) / MM_PER_UNIT - shape.padding)
     if cfg.marker_half_plane not in ('off', 'prefer', 'hard'):
         raise ValueError(f'unknown marker_half_plane {cfg.marker_half_plane!r}, expected off, prefer or hard')
-    marker = MARKER_MM / MM_PER_UNIT
-    split_offset = marker if cfg.marker_half_plane == 'hard' else 0.0
+    # a disc (T7) is the drawn node itself: the share always counts from its top / bottom, not from its center
+    split_offset = marker if cfg.marker_half_plane == 'hard' or disc > 0 else 0.0
     slider = Slider.build(node, shape, label_type, node_radius, split_offset)
     clearance = shape.padding * EDGE_CLEARANCE_MM / PADDING_MM
     rules = LabelRules(obstacles, nid, shape, label_type, slider, clearance, cfg.edge_separation)
@@ -368,7 +383,7 @@ def _sliding_label(
         _, y0, _, y1 = shape.ink.bounds
         beside = slider.heights(y0, y1)
     clear_split = split_line(shape, label_type, marker) if cfg.marker_half_plane == 'prefer' and layer is not None else None
-    return SlidingLabel(lid, nid, label_type, text, shape, slider, rules, feasible, layer, beside, clear_split)
+    return SlidingLabel(lid, nid, label_type, text, shape, slider, rules, feasible, layer, beside, clear_split, disc)
 
 def place_labels(
         labels: List[SlidingLabel],
@@ -645,7 +660,7 @@ def place_labels(
         x, y = pos[e][chosen[e] - start[e]]
         placed[L.label_id] = Candidate(
             label_id=L.label_id, node_id=L.node_id, node_pos=L.slider.node, label_type=L.label_type,
-            text=L.text, shape=L.shape, position=(float(x), float(y))
+            text=L.text, shape=L.shape, position=(float(x), float(y)), disc=L.disc
         )
     return placed
 
@@ -960,7 +975,8 @@ def _association(label: SlidingLabel, positions: np.ndarray, obstacles: Obstacle
     if not len(positions):
         return np.zeros(0)
     inks = translate_many(label.shape.ink, positions)
-    node_gap = shapely.distance(inks, shapely.points(np.asarray(label.slider.node))) - MARKER_MM / MM_PER_UNIT
+    marker = label.disc if label.disc > 0 else MARKER_MM / MM_PER_UNIT
+    node_gap = shapely.distance(inks, shapely.points(np.asarray(label.slider.node))) - marker
     reach = ASSOCIATION_REACH_MM / MM_PER_UNIT
     edge_gap = np.full(len(positions), reach)
     i, j = obstacles.edge_tree.query(inks, predicate='dwithin', distance=reach)
@@ -1079,10 +1095,15 @@ def _clearance(
         if label.node_id not in (u, v):
             obst.append(obstacles.edges[e])
             continue
-        far = np.asarray(obstacles.edges[e].coords)[1 if u == label.node_id else 0]
-        d = np.hypot(*(far - node))
+        if u == v:
+            continue  # the own circle of an outer node (T7)
+        coords = np.asarray(obstacles.edges[e].coords)
+        near, far = (coords[0], coords[1]) if u == label.node_id else (coords[1], coords[0])
+        if label.disc <= 0:
+            near = node
+        d = np.hypot(*(far - near))
         if d > cap:
-            obst.append(LineString([node + (far - node) * cap / d, far]))
+            obst.append(LineString([near + (far - near) * cap / d, far]))
     near = ((obstacles.node_xy >= lo) & (obstacles.node_xy <= hi)).all(axis=1)
     for i in np.flatnonzero(near):
         if obstacles.node_ids[i] != label.node_id:

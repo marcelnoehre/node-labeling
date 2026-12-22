@@ -15,6 +15,7 @@ from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.overflow.binders import Layout
 from node_labeling.v2.overflow.freespace import place_overflow
 from node_labeling.v2.utils.outline import face_outline
+from node_labeling.v2.nested import build_nested_graph, geometric_faces, inner_hulls
 
 def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> Optional[Dict[int, Candidate]]:
     '''
@@ -48,23 +49,31 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
     relations = list(lattice.cover_relations())
     positions = lattice.positions
 
-    # planarize graph
+    # planarize graph (nested line diagrams, T7: discs, clipped outer edges, normalized at their own scale)
     start_time = time.perf_counter()
-    intersections = find_intersections(relations, positions)
-    G = build_planar_graph(relations, positions, intersections)
+    nesting = None
+    if lattice.nested:
+        G, nesting, intersection_points = build_nested_graph(lattice, cfg)
+        face_G = nesting.face_graph
+    else:
+        intersections = find_intersections(relations, positions)
+        G = build_planar_graph(relations, positions, intersections)
+        face_G = G
     planarize_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
         print(f"\033[1;36m[RUNTIME]\033[0m Planarize runtime: \033[1;32m{planarize_duration:.2f} ms\033[0m")
 
     # normalize positions
-    normalize_positions(G)
-    intersection_points = normalize_intersections(G, intersections)
+    if nesting is None:
+        normalize_positions(G)
+        intersection_points = normalize_intersections(G, intersections)
     if cfg.plot:
         plot_graph(
             G,
             nodes,
             relations,
-            output_path='figs/input.pdf'
+            output_path='figs/input.pdf',
+            nesting=nesting
         )
         plot_graph(
             G,
@@ -72,16 +81,19 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             relations,
             output_path='figs/intersections.pdf',
             intersections=intersection_points,
-            show_intersections=True
+            show_intersections=True,
+            nesting=nesting
         )
 
     # faces
     start_time = time.perf_counter()
-    alpha_shape, bounded_faces, areas, centroids = extract_faces(G)
+    alpha_shape, bounded_faces, areas, centroids = extract_faces(face_G) if nesting is None else geometric_faces(face_G)
     if cfg.diagram_outline == 'faces':
-        alpha_shape = face_outline(G, bounded_faces, alpha_shape)
+        alpha_shape = face_outline(face_G, bounded_faces, alpha_shape)
     elif cfg.diagram_outline != 'alpha':
         raise ValueError(f'unknown diagram outline {cfg.diagram_outline!r}, expected faces or alpha')
+    if nesting is not None:
+        nesting.inner_hulls = inner_hulls(G, nesting, bounded_faces)
     topology_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
         print(f"\033[1;36m[RUNTIME]\033[0m Compute topology: \033[1;32m{topology_duration:.2f} ms\033[0m")
@@ -98,12 +110,13 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             bounded_faces=bounded_faces,
             areas=areas,
             centroids=centroids,
-            show_face_areas=True
+            show_face_areas=True,
+            nesting=nesting
         )
 
     # labels on sliders: shapes, sliders and feasible sets (T5/T6)
     start_time = time.perf_counter()
-    obstacles = build_obstacles(G, lattice, alpha_shape)
+    obstacles = build_obstacles(G, lattice, alpha_shape, nesting)
     sliding_labels = prepare_labels(G, collect_labels(lattice, cfg), obstacles, cfg)
     feasible_duration = (time.perf_counter() - start_time) * 1000
     if cfg.runtime:
@@ -121,7 +134,7 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
     direct = {lid: candidate for lid, candidate in placed.items() if candidate is not None}
     at_node = lambda L: Candidate(
         label_id=L.label_id, node_id=L.node_id, node_pos=L.slider.node, label_type=L.label_type,
-        text=L.text, shape=L.shape, position=L.slider.node, overflow=True
+        text=L.text, shape=L.shape, position=L.slider.node, overflow=True, disc=L.disc
     )
     overflow = {L.label_id: at_node(L) for L in sliding_labels if placed[L.label_id] is None}
     overflow_rows = {lid: [at_node(V) for V in variants.get(lid, [])] for lid in overflow}
@@ -137,7 +150,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             output_path='figs/placed.pdf',
             label_candidates=direct,
             colored_label_candidates=True,
-            show_legend=True
+            show_legend=True,
+            nesting=nesting
         )
         plot_graph(
             G,
@@ -146,7 +160,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             output_path='figs/sliders.pdf',
             label_candidates=direct,
             colored_label_candidates=True,
-            sliders=sliding_labels
+            sliders=sliding_labels,
+            nesting=nesting
         )
         plot_graph(
             G,
@@ -155,7 +170,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             output_path='figs/all_overflow_candidates.pdf',
             label_candidates=direct,
             colored_label_candidates=True,
-            overflow_candidates=overflow
+            overflow_candidates=overflow,
+            nesting=nesting
         )
 
     start_time = time.perf_counter()
@@ -172,7 +188,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             label_candidates=direct,
             colored_label_candidates=True,
             overflow_candidates=overflow,
-            grid_candidates=spots
+            grid_candidates=spots,
+            nesting=nesting
         )
 
     if cfg.plot:
@@ -183,7 +200,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             output_path='figs/final.pdf',
             label_candidates=direct,
             colored_label_candidates=True,
-            overflow_candidates=overflow
+            overflow_candidates=overflow,
+            nesting=nesting
         )
 
     total_duration = (time.perf_counter() - init_time) * 1000
@@ -197,7 +215,8 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
             relations,
             output_path=f'figs/{Path(graphml).stem}.pdf',
             label_candidates=direct,
-            overflow_candidates=overflow
+            overflow_candidates=overflow,
+            nesting=nesting
         )
         return None
 

@@ -28,6 +28,9 @@ def label(graphml: str, cfg: Optional[Config] = None, export: bool = False) -> O
     '''
     cfg = cfg or Config()
     if cfg.version == 1:
+        from node_labeling.utils.graph_lattice import GraphLattice
+        if GraphLattice(graphml).nested:
+            raise ValueError(f'{graphml} is a nested line diagram, which only version 2 can label')
         from node_labeling.v1.pipeline import label as run
     elif cfg.version == 2:
         from node_labeling.v2.pipeline import label as run
