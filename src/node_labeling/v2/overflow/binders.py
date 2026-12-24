@@ -34,6 +34,7 @@ ROOM_CROSS_DEG: float = 30.0
 PORT_SLACK_MM: float = 1.0
 GAP_CLEAR: bool = True
 NODE_KEEP_EPS: float = 1e-9
+NODE_TIGHT_MM: float = 1.7
 
 @dataclass
 class Layout:
@@ -68,6 +69,9 @@ class Layout:
         outer nodes of a nested diagram (T7), in the order of `disc_tree`
     disc_tree : STRtree
         index over their discs (empty for a plain diagram)
+    node_radius : float
+        least distance of binders to other nodes (`node_keep`); `NODE_TIGHT_MM` while
+        `freespace._tight` looks for a binder for a label nothing else worked for
     '''
     G: nx.Graph
     obstacles: Obstacles
@@ -81,6 +85,7 @@ class Layout:
     faces_of: Dict[Hashable, Set[int]]
     disc_ids: List[Hashable] = field(default_factory=list)
     disc_tree: STRtree = field(default_factory=lambda: STRtree([]))
+    node_radius: float = NODE_RADIUS
     _crossings: Dict[Tuple[Hashable, int], int] = field(default_factory=dict)
 
     @classmethod
@@ -216,9 +221,9 @@ class Layout:
         x, y = self.G.nodes[node_id]['pos']
         return float(x), float(y)
 
-def node_keep(node: Tuple[float, float], xy: np.ndarray) -> np.ndarray:
+def node_keep(node: Tuple[float, float], xy: np.ndarray, radius: float = NODE_RADIUS) -> np.ndarray:
     '''
-    Least distance a binder from `node` keeps to other nodes (T14.1): `NODE_RADIUS`,
+    Least distance a binder from `node` keeps to other nodes (T14.1): `radius`,
     or for a node closer than that to the own node (markers drawn almost on top
     of each other) its distance to the own node, so the binder can still leave its
     node, away from the other one.
@@ -229,6 +234,8 @@ def node_keep(node: Tuple[float, float], xy: np.ndarray) -> np.ndarray:
         the binder's node
     xy : np.ndarray
         (n, 2) other nodes
+    radius : float
+        distance to nodes that are far enough from the own one (`Layout.node_radius`)
 
     Returns
     -------
@@ -236,7 +243,7 @@ def node_keep(node: Tuple[float, float], xy: np.ndarray) -> np.ndarray:
         least distance per other node (normalized units)
     '''
     own = np.hypot(*(np.asarray(xy, dtype=float) - np.asarray(node, dtype=float)).T)
-    return np.minimum(NODE_RADIUS, own - NODE_KEEP_EPS)
+    return np.minimum(radius, own - NODE_KEEP_EPS)
 
 def node_gap(candidate: Candidate, radius: float = MARKER_RADIUS) -> Optional[LineString]:
     '''
@@ -373,7 +380,7 @@ class Conflicts:
     hard : int
         hits of other labels (strict: pads, soft: bodies = letters with closed gaps + edge clearance) and placed
         overflow labels, gaps between a label at its node and the node (`node_gap`), nodes closer than
-        `NODE_RADIUS` (or than they are to the own node, `node_keep`), attachment closer than `NODE_RADIUS` to a forbidden edge, a binder dot that comes closer
+        `Layout.node_radius` (or than they are to the own node, `node_keep`), attachment closer than `NODE_RADIUS` to a forbidden edge, a binder dot that comes closer
         than `DOT_CLEARANCE_MM` to anything (edges, node markers, letters, binders, dots); curves also:
         passing through the own label, loops, leaving the node along one of its edges
     binder_cross : int
@@ -479,7 +486,7 @@ def conflicts(
     others = np.array([nid != candidate.node_id for nid in obst.node_ids], dtype=bool)
     if others.any():
         xy = obst.node_xy[others]
-        hard += int((shapely.distance(line, shapely.points(xy)) < node_keep(candidate.node_pos, xy)).sum())
+        hard += int((shapely.distance(line, shapely.points(xy)) < node_keep(candidate.node_pos, xy, layout.node_radius)).sum())
 
     end = Point(binder.end)
     for a, b in edges or []:

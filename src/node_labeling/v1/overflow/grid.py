@@ -1,7 +1,6 @@
 import numpy as np
 import networkx as nx
 
-from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any
 from shapely import unary_union
 from shapely.geometry import Polygon
@@ -194,7 +193,7 @@ def _generate_candidates(
 
 def _generate_grid_candidates(args: Dict[str, Any]) -> Tuple[int, List[Tuple[LabelCandidate, float]]]:
     '''
-    Worker function for parallel label candidate generation.
+    Grid candidates of one overflow label.
 
     Parameters
     ----------
@@ -283,9 +282,8 @@ def grid_overflow_candidates(
                     'cfg': cfg
                 })
 
-    with ThreadPoolExecutor() as pool:
-        results = pool.map(_generate_grid_candidates, tasks)
-        for g_lid, candidates in results:
-            grid_candidates[g_lid] = candidates
+    # one after the other: the tasks share prepared polygons, which GEOS does not allow in several threads (segfaults)
+    for g_lid, candidates in map(_generate_grid_candidates, tasks):
+        grid_candidates[g_lid] = candidates
 
     return grid_candidates

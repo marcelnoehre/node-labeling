@@ -13,9 +13,9 @@ Node ids, coordinates and edges stay as in the drawing.
 If the lattice has automorphisms, several matchings exist; all of them give a correct diagram. The script takes the
 one whose objects and attributes, read left to right in the drawing, are closest to their order in the context.
 
-    uv run python scripts/cxt_labels_to_graphml.py data/test/contexts data/test/dimflux data/test/labeled
+    uv run python scripts/cxt_labels_to_graphml.py data/test/contexts/real-world data/test/dimflux/real-world data/test/labeled/real-world
 
-Drawings without a context of the same name (`-` and `_` are treated alike) are skipped and reported.
+Drawings without a context of the same name (`-` and `_` are treated alike, case is ignored) are skipped and reported.
 '''
 import argparse
 import itertools
@@ -142,6 +142,64 @@ def _disorder(mapping: Dict, lattice: nx.DiGraph, drawing: nx.DiGraph) -> Tuple[
     return tuple(result)
 
 
+class _LatticeMatcher(DiGraphMatcher):
+    '''
+    Isomorphisms of two Hasse diagrams (edges downwards), found in the same order as by `DiGraphMatcher`, but with
+    far fewer dead ends: an isomorphism keeps the order, the joins and the meets, so a pair of nodes is dropped as soon
+    as one of these differs. Without it, the search does not end for large symmetric lattices (e.g. partitions of 5).
+    '''
+
+    def __init__(self, G1: nx.DiGraph, G2: nx.DiGraph):
+        '''
+        Parameters
+        ----------
+        G1, G2 : nx.DiGraph
+            Hasse diagrams of two lattices
+        '''
+        super().__init__(G1, G2)
+        self.bounds = [self._bounds(G) for G in (G1, G2)]
+
+    @staticmethod
+    def _bounds(G: nx.DiGraph) -> Dict:
+        '''
+        Returns
+        -------
+        bounds : Dict
+            for each pair of nodes: join, meet, and the numbers of nodes above the join and below the meet
+        '''
+        up = {n: nx.ancestors(G, n) | {n} for n in G}
+        down = {n: nx.descendants(G, n) | {n} for n in G}
+        bounds = {}
+        for a in G:
+            for b in G:
+                above, below = up[a] & up[b], down[a] & down[b]
+                join = max(above, key=lambda n: len(up[n]), default=None)
+                meet = max(below, key=lambda n: len(down[n]), default=None)
+                bounds[a, b] = (join, meet, len(above), len(below))
+        return bounds
+
+    def semantic_feasibility(self, n1, n2) -> bool:
+        '''
+        Returns
+        -------
+        feasible : bool
+            whether n1 → n2 agrees with the pairs mapped so far
+        '''
+        b1, b2 = self.bounds
+        if b1[n1, n1][2:] != b2[n2, n2][2:]:
+            return False
+        # n1 and the bounds of n1 with every mapped node need one image each, and no two the same
+        image, source = {n1: n2}, {n2: n1}
+        for u, v in self.core_1.items():
+            p, q = b1[n1, u], b2[n2, v]
+            if p[2:] != q[2:]:
+                return False
+            for x, y in zip(p[:2], q[:2]):
+                if image.setdefault(x, y) != y or source.setdefault(y, x) != x or self.core_1.get(x, y) != y:
+                    return False
+        return True
+
+
 def match(lattice: nx.DiGraph, drawing: nx.DiGraph) -> Tuple[Optional[Dict], int]:
     '''
     Returns
@@ -153,7 +211,7 @@ def match(lattice: nx.DiGraph, drawing: nx.DiGraph) -> Tuple[Optional[Dict], int
     if lattice.number_of_nodes() != drawing.number_of_nodes() or \
             lattice.number_of_edges() != drawing.number_of_edges():
         return None, 0
-    matcher = DiGraphMatcher(lattice, drawing)
+    matcher = _LatticeMatcher(lattice, drawing)
     best, best_key, count = None, None, 0
     for mapping in matcher.isomorphisms_iter():
         count += 1
@@ -228,17 +286,27 @@ def label_drawing(context: Context, drawing: nx.DiGraph) -> Tuple[nx.DiGraph, in
     return labeled, count
 
 
+def _key(path: Path) -> str:
+    '''
+    Returns
+    -------
+    key : str
+        file name for matching contexts and drawings
+    '''
+    return path.stem.replace('-', '_').lower()
+
+
 def main():
     parser = argparse.ArgumentParser(description='Label unlabeled lattice drawings (.graphml) from their contexts')
     parser.add_argument('contexts', type=Path, help='directory with <name>.cxt')
     parser.add_argument('drawings', type=Path, help='directory with <name>.graphml')
     parser.add_argument('out', type=Path, help='output directory')
     args = parser.parse_args()
-    contexts = {p.stem.replace('-', '_'): p for p in sorted(args.contexts.glob('*.cxt'))}
+    contexts = {_key(p): p for p in sorted(args.contexts.glob('*.cxt'))}
     args.out.mkdir(parents=True, exist_ok=True)
     failed = False
     for path in sorted(args.drawings.glob('*.graphml')):
-        cxt = contexts.get(path.stem.replace('-', '_'))
+        cxt = contexts.get(_key(path))
         if cxt is None:
             print(f'{path.name}: no context, skipped')
             continue
@@ -252,7 +320,7 @@ def main():
         nx.write_graphml(labeled, target)
         note = 'unique' if count == 1 else f'{count}{"+" if count >= MAX_MATCHINGS else ""} matchings'
         print(f'{cxt.name} + {path.name} -> {target} ({labeled.number_of_nodes()} nodes, {note})')
-    drawn = {p.stem.replace('-', '_') for p in args.drawings.glob('*.graphml')}
+    drawn = {_key(p) for p in args.drawings.glob('*.graphml')}
     for stem, cxt in contexts.items():
         if stem not in drawn:
             print(f'{cxt.name}: no drawing')

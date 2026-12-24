@@ -17,7 +17,7 @@ from node_labeling.v2.filter.shape_rules import CIRCLE_HALF_WIDTH, clearance_sha
 from node_labeling.v2.models.candidate import Candidate
 from node_labeling.v2.models.label_shape import LabelShape
 from node_labeling.v2.overflow.binders import (
-    DOT_RADIUS, MARKER_RADIUS, ROOM_CROSS_DEG, Conflicts, Layout, attach_many, conflicts, route, straighten
+    DOT_RADIUS, MARKER_RADIUS, NODE_TIGHT_MM, ROOM_CROSS_DEG, Conflicts, Layout, attach_many, conflicts, route, straighten
 )
 from node_labeling.v2.overflow.paths import place_routed
 from node_labeling.v2.utils.shapes import translate_many
@@ -178,8 +178,11 @@ def place_overflow(
        compared). Steps 1–5 use the own layout only.
        Routed binders (T14, `cfg.routed_binders`): a label for which neither
        the fallback nor a move finds an acceptable binder gets a binder found
-       by path finding through the diagram (`paths.place_routed`); only if
-       that fails too: "could not be placed".
+       by path finding through the diagram (`paths.place_routed`).
+       Tight binders (T16): if that fails too, step 5's binder stays if it runs
+       over nothing, else the routed binder and the fallback are tried once more
+       with binders that pass other nodes closer (`_tight`). Only then: "could not be placed", or a warning if the binder
+       of step 5 has to stay although it runs into something.
 
     The dot room is part of a position (step 1): the dot at the attachment
     nearest to the node keeps `DOT_CLEARANCE_MM` from edges, node markers and
@@ -260,11 +263,15 @@ def place_overflow(
             if moved is None and cfg.routed_binders else None
         if moved is not None:
             result = moved
-        elif routed is not None:
-            rest[lid] = routed
+            continue
+        found = routed if routed is not None else _tight(layout, lid, rows(lid), result[lid], rest, context, cfg)
+        if found is not None:
+            rest[lid] = found
             result = rest
         elif lid not in chosen:
             warnings.warn(f'Label {lid} ({overflow[lid].text!r}) could not be placed and is drawn at its node')
+        else:
+            warnings.warn(f'Label {lid} ({overflow[lid].text!r}): no binder without conflicts, it may run through a label or another node')
     result = straighten(layout, result, [], cfg)
 
     dev = {lid: [(overflow[lid].moved(p), float(k)) for p, k in zip(*spots[lid])] for lid in lids}
@@ -1432,6 +1439,56 @@ def _move_blocker(
         if best is None or added < best[0]:
             best = (added, trial)
     return None if best is None else best[1]
+
+def _tight(
+        layout: Layout,
+        lid: int,
+        rows: List[Candidate],
+        current: Candidate,
+        rest: Dict[int, Candidate],
+        context: _Context,
+        cfg: Config
+) -> Optional[Candidate]:
+    '''
+    Last try for a label without an acceptable binder (T16). The binder from step 5
+    stays if all it does is pass another node closely, without running over its
+    marker (`MARKER_RADIUS`): better than a label farther away. Otherwise binders
+    may pass other nodes at `NODE_TIGHT_MM` instead of `NODE_RADIUS`, which opens the
+    way between nodes that are close together: the result of `place_routed` (ranks
+    positions by the binder they really need, so it stays closer), else of
+    `_fallback_rows`.
+
+    Parameters
+    ----------
+    layout : Layout
+        fixed context
+    lid : int
+        label id
+    rows : List[Candidate]
+        the label's row layouts (`_fallback_rows`)
+    current : Candidate
+        the label as step 5 left it (binder None: no position)
+    rest : Dict[int, Candidate]
+        overflow labels, this one at its node; those with a binder are placed
+    context : _Context
+        free-space context
+    cfg : Config
+        configuration
+
+    Returns
+    -------
+    candidate : Optional[Candidate]
+        label with position and binder, None if nothing fits
+    '''
+    radius, layout.node_radius = layout.node_radius, MARKER_RADIUS
+    try:
+        if current.binder is not None and _acceptable(conflicts(layout, lid, current, current.binder, rest, soft=True)):
+            return current
+        layout.node_radius = NODE_TIGHT_MM / MM_PER_UNIT
+        found = place_routed(layout, lid, rows, rest, context, cfg, _row_cost) if cfg.routed_binders else None
+        return found if found is not None else _fallback_rows(layout, lid, rows, rest, context, cfg)
+    finally:
+        layout.node_radius = radius
 
 def _with_binder(
         layout: Layout,

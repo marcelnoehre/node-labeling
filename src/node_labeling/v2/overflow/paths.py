@@ -39,7 +39,7 @@ class PathGrid:
     from the node to every cell (one Dijkstra run).
 
     Cells are `PATH_STEP_MM` apart. Blocked (no path may enter): other nodes
-    closer than `NODE_RADIUS` (`binders.node_keep`), the bodies of the labels at their nodes and of the
+    closer than `Layout.node_radius` (`binders.node_keep`), the bodies of the labels at their nodes and of the
     placed overflow labels, the gaps between a label at its node and the node
     (`binders.node_gap`), placed binders (no crossings) and their dots
     (`DOT_RADIUS` + `DOT_CLEARANCE_MM`); every obstacle grown by half a cell
@@ -79,7 +79,7 @@ class PathGrid:
 
         node_xy = layout.obstacles.node_xy
         others = node_xy[np.hypot(*(node_xy - np.asarray(node)).T) > 1e-9]
-        self._discs(blocked, others, node_keep(node, others) + 0.5 * h)
+        self._discs(blocked, others, node_keep(node, others, layout.node_radius) + 0.5 * h)
         placed = [c for o, c in result.items() if o != lid and c.binder is not None]
         clear = DOT_CLEARANCE_MM / MM_PER_UNIT
         self._discs(blocked, np.array([c.binder.end for c in placed]).reshape(-1, 2), DOT_RADIUS + clear + 0.5 * h)
