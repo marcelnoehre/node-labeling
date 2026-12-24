@@ -77,8 +77,8 @@ class Candidate:
         Returns
         -------
         exp : Polygon
-            expanded outline at the position: grown away from the node, or
-            symmetric for overflow labels (see `LabelShape.exp`)
+            expanded outline at the position: grown on every side that does not
+            face the node, or symmetric for overflow labels (see `LabelShape.exp`)
         '''
         if self.overflow:
             local = self.shape.overflow_exp
