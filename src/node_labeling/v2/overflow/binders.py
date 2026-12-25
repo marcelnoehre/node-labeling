@@ -35,6 +35,7 @@ PORT_SLACK_MM: float = 1.0
 GAP_CLEAR: bool = True
 NODE_KEEP_EPS: float = 1e-9
 NODE_TIGHT_MM: float = 1.7
+ROUTE_REACH_MM: float = ROOM_MM + 2.0
 
 @dataclass
 class Layout:
@@ -87,6 +88,8 @@ class Layout:
     disc_tree: STRtree = field(default_factory=lambda: STRtree([]))
     node_radius: float = NODE_RADIUS
     _crossings: Dict[Tuple[Hashable, int], int] = field(default_factory=dict)
+    _others: Dict[Hashable, Tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    _routes: Dict[tuple, Optional[Tuple[Binder, 'Conflicts']]] = field(default_factory=dict)
 
     @classmethod
     def build(cls, G: nx.Graph, obstacles: Obstacles, direct: List[Candidate],
@@ -221,6 +224,61 @@ class Layout:
         x, y = self.G.nodes[node_id]['pos']
         return float(x), float(y)
 
+    def other_nodes(self, node_id: Hashable) -> Tuple[np.ndarray, np.ndarray]:
+        '''
+        Parameters
+        ----------
+        node_id : Hashable
+            node
+
+        Returns
+        -------
+        xy, points : Tuple[np.ndarray, np.ndarray]
+            positions of all other nodes, as coordinates (n, 2) and as shapely points (cached)
+        '''
+        if node_id not in self._others:
+            obst = self.obstacles
+            xy = obst.node_xy[np.array([nid != node_id for nid in obst.node_ids], dtype=bool)]
+            self._others[node_id] = xy, shapely.points(xy)
+        return self._others[node_id]
+
+def near_labels(candidate: Candidate, overflow: Dict[int, Candidate], margin_mm: float) -> Dict[int, Candidate]:
+    '''
+    Placed overflow labels that can matter for the binders of a label at its
+    position: their letters or binder reach into the box around everything a binder
+    of it can cover, grown by `margin_mm`. A curve stays within a third of its chord
+    (`CONTROL_FRACTION`) of its two ends.
+
+    Parameters
+    ----------
+    candidate : Candidate
+        overflow label at its position
+    overflow : Dict[int, Candidate]
+        overflow labels; those with a binder are placed
+    margin_mm : float
+        largest distance the caller looks at
+
+    Returns
+    -------
+    near : Dict[int, Candidate]
+        the other placed labels in reach
+    '''
+    (x, y), (nx_, ny_) = candidate.position, candidate.node_pos
+    x0, y0, x1, y1 = candidate.shape.dot_ring.bounds
+    x0, y0, x1, y1 = min(x0 + x, nx_), min(y0 + y, ny_), max(x1 + x, nx_), max(y1 + y, ny_)
+    grow = CONTROL_FRACTION * float(np.hypot(x1 - x0, y1 - y0)) + margin_mm / MM_PER_UNIT
+    x0, y0, x1, y1 = x0 - grow, y0 - grow, x1 + grow, y1 + grow
+    near = {}
+    for lid, other in overflow.items():
+        if other.binder is None or lid == candidate.label_id:
+            continue
+        a0, b0, a1, b1 = other.shape.body.bounds
+        c0, d0, c1, d1 = other.binder.line.bounds
+        x, y = other.position
+        if min(a0 + x, c0) <= x1 and max(a1 + x, c1) >= x0 and min(b0 + y, d0) <= y1 and max(b1 + y, d1) >= y0:
+            near[lid] = other
+    return near
+
 def node_keep(node: Tuple[float, float], xy: np.ndarray, radius: float = NODE_RADIUS) -> np.ndarray:
     '''
     Least distance a binder from `node` keeps to other nodes (T14.1): `radius`,
@@ -317,28 +375,29 @@ def attach(candidate: Candidate) -> Binder:
     a = ring.interpolate(ring.project(node))
     return Binder(start=origin(candidate, (a.x, a.y)), end=(a.x, a.y))
 
-def attach_many(candidates: List[Candidate]) -> List[Binder]:
+def attach_ends(candidate: Candidate, P: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     '''
-    `attach` for many positions of one label at once.
+    `attach` for many positions of one label, end points only.
 
     Parameters
     ----------
-    candidates : List[Candidate]
-        the same label at different positions
+    candidate : Candidate
+        overflow label
+    P : np.ndarray
+        (n, 2) drawing points
 
     Returns
     -------
-    binders : List[Binder]
-        shortest binder per position
+    starts, ends : Tuple[np.ndarray, np.ndarray]
+        (n, 2) node end and label end of the shortest binder per position
     '''
-    if not candidates:
-        return []
-    shape = candidates[0].shape
-    pos = np.array([c.position for c in candidates])
-    q = np.asarray(candidates[0].node_pos) - pos
-    lines = shapely.shortest_line(shape.dot_ring.exterior, shapely.points(q))
-    ends = shapely.get_coordinates(lines).reshape(-1, 2, 2)[:, 0] + pos
-    return [Binder(start=origin(c, (x, y)), end=(float(x), float(y))) for c, (x, y) in zip(candidates, ends)]
+    P = np.asarray(P, dtype=float).reshape(-1, 2)
+    node = np.asarray(candidate.node_pos, dtype=float)
+    lines = shapely.shortest_line(candidate.shape.dot_ring.exterior, shapely.points(node - P))
+    ends = shapely.get_coordinates(lines).reshape(-1, 2, 2)[:, 0] + P
+    if candidate.disc <= 0:
+        return np.tile(node, (len(P), 1)), ends
+    return np.array([origin(candidate, e) for e in ends], dtype=float).reshape(-1, 2), ends
 
 def alternatives(candidate: Candidate, samples: int = ATTACH_SAMPLES) -> List[Binder]:
     '''
@@ -433,6 +492,8 @@ class Conflicts:
             return False
         return max_edge_crossings < 0 or self.edge_cross <= max_edge_crossings
 
+RULED_OUT = Conflicts(1, 0, 0)
+
 def conflicts(
         layout: Layout,
         lid: int,
@@ -440,7 +501,8 @@ def conflicts(
         binder: Binder,
         overflow: Dict[int, Candidate],
         soft: bool = False,
-        edges: Optional[List[Tuple[Hashable, Hashable]]] = None
+        edges: Optional[List[Tuple[Hashable, Hashable]]] = None,
+        first: bool = False
 ) -> Conflicts:
     '''
     Count the conflicts of a binder (v1's `binding_line_valid` rules on shapes, as counts).
@@ -463,6 +525,9 @@ def conflicts(
         pads (overflow labels: exp shapes)
     edges : Optional[List[Tuple[Hashable, Hashable]]]
         edges the attachment keeps away from
+    first : bool
+        stop at the first hard conflict (count 1, crossings not counted), if only free of
+        hard conflicts or not matters
 
     Returns
     -------
@@ -471,22 +536,29 @@ def conflicts(
     '''
     line = binder.line
     hard = binder_cross = 0
-    for o_lid, other in overflow.items():
-        if o_lid == lid or other.binder is None:
-            continue
-        hard += line.intersects(other.body if soft else other.exp)
-        hard += other.binder.line.intersects(candidate.body if soft else candidate.exp)
-        binder_cross += line.crosses(other.binder.line)
+    placed = [c for o, c in overflow.items() if o != lid and c.binder is not None]
+    if placed:
+        shapes = np.array([c.body if soft else c.exp for c in placed], dtype=object)
+        lines = np.array([c.binder.line for c in placed], dtype=object)
+        shapely.prepare(shapes)
+        hard += int(shapely.intersects(shapes, line).sum())
+        hard += int(shapely.intersects(candidate.body if soft else candidate.exp, lines).sum())
+        binder_cross += int(shapely.crosses(line, lines).sum())
+    if first and hard:
+        return RULED_OUT
 
     tree = layout.body_tree if soft else layout.pad_tree
     hard += len(tree.query(line, predicate='intersects'))
     hard += len(layout.gap_tree.query(line, predicate='intersects'))
+    if first and hard:
+        return RULED_OUT
 
     obst = layout.obstacles
-    others = np.array([nid != candidate.node_id for nid in obst.node_ids], dtype=bool)
-    if others.any():
-        xy = obst.node_xy[others]
-        hard += int((shapely.distance(line, shapely.points(xy)) < node_keep(candidate.node_pos, xy, layout.node_radius)).sum())
+    xy, points = layout.other_nodes(candidate.node_id)
+    if len(xy):
+        hard += int((shapely.distance(line, points) < node_keep(candidate.node_pos, xy, layout.node_radius)).sum())
+        if first and hard:
+            return RULED_OUT
 
     end = Point(binder.end)
     for a, b in edges or []:
@@ -496,6 +568,8 @@ def conflicts(
     hard += layout.foreign_discs(candidate, line)
     if not binder.straight:
         hard += _curve_faults(layout, candidate, binder)
+    if first and hard:
+        return RULED_OUT
     edge_cross = len(obst.edge_tree.query(line, predicate='crosses'))
     edge_min = layout.min_crossings(candidate.node_id, binder.end)
     return Conflicts(int(hard), int(binder_cross), int(edge_cross), int(edge_min))
@@ -761,6 +835,37 @@ def route(
     route : Optional[Tuple[Binder, Conflicts]]
         best acceptable binder with its conflicts, None if no option is acceptable (unless `any_binder`)
     '''
+    overflow = near_labels(candidate, overflow, ROUTE_REACH_MM)
+    if edges is None:
+        # the overflow stage asks for the same binder again and again (rounds, passes, fallbacks) while only labels out
+        # of reach moved
+        key = (lid, candidate.shape, candidate.position, soft, max_edge_crossings, other_attachments, any_binder,
+               allow_binder_crossings, attachment_slack, layout.node_radius,
+               tuple((o, c.shape, c.position, c.binder) for o, c in sorted(overflow.items())))
+        if key not in layout._routes:
+            layout._routes[key] = _route(layout, lid, candidate, overflow, cfg, soft, edges, max_edge_crossings, other_attachments,
+                                         any_binder, allow_binder_crossings, attachment_slack)
+        return layout._routes[key]
+    return _route(layout, lid, candidate, overflow, cfg, soft, edges, max_edge_crossings, other_attachments, any_binder,
+                  allow_binder_crossings, attachment_slack)
+
+def _route(
+        layout: Layout,
+        lid: int,
+        candidate: Candidate,
+        overflow: Dict[int, Candidate],
+        cfg: Config,
+        soft: bool,
+        edges: Optional[List[Tuple[Hashable, Hashable]]],
+        max_edge_crossings: int,
+        other_attachments: bool,
+        any_binder: bool,
+        allow_binder_crossings: bool,
+        attachment_slack: float
+) -> Optional[Tuple[Binder, Conflicts]]:
+    '''
+    `route` with the overflow labels in reach only, not cached.
+    '''
     straight = attach(candidate)
     found = [(straight, conflicts(layout, lid, candidate, straight, overflow, soft, edges))]
     if found[0][1].free:
@@ -788,7 +893,7 @@ def route(
         if best_free is not None and bound >= binder_cost(best_free, cfg):
             break
         b = make()
-        c = conflicts(layout, lid, candidate, b, overflow, soft, edges)
+        c = conflicts(layout, lid, candidate, b, overflow, soft, edges, first=not any_binder)
         found.append((b, c))
         if c.free and (best_free is None or binder_cost(b, cfg) < binder_cost(best_free, cfg)):
             best_free = b
@@ -917,7 +1022,8 @@ def _edge_room(layout: Layout, candidate: Candidate, line: LineString) -> float:
             d = min(d, reach * min(1.0, angle / ROOM_CROSS_DEG))
     return d
 
-def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate], shortest: float) -> float:
+def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, overflow: Dict[int, Candidate], shortest: float,
+                room: Optional[float] = None) -> float:
     '''
     Free space around a binder up to `ROOM_MM` (with `ROOM_EDGES` also towards
     edges, see `binder_room`), minus `ROOM_CURVE_MM` for a curve, `ROOM_LENGTH`
@@ -938,13 +1044,16 @@ def _room_score(layout: Layout, lid: int, candidate: Candidate, binder: Binder, 
         overflow labels
     shortest : float
         length of the shortest binder (units)
+    room : Optional[float]
+        free space (mm) if known; `ROOM_MM` gives an upper bound of the score
 
     Returns
     -------
     score : float
         larger is better (mm)
     '''
-    room = min(binder_room(layout, lid, candidate, binder, overflow, ROOM_EDGES), ROOM_MM)
+    if room is None:
+        room = min(binder_room(layout, lid, candidate, binder, overflow, ROOM_EDGES), ROOM_MM)
     longer = max(binder.length - shortest, 0.0) * MM_PER_UNIT
     port = ROOM_PORT * port_offset(candidate, binder) if ROOM_PORT > 0 else 0.0
     return room - (0.0 if binder.straight else ROOM_CURVE_MM) - ROOM_LENGTH * longer - port
@@ -1014,7 +1123,9 @@ def _roomier(
                     if port is not None:
                         options.append(curve(candidate, side * a1, side * b1, port))
     for b in options:
-        c = conflicts(layout, lid, candidate, b, overflow, soft, edges)
+        if not _room_score(layout, lid, candidate, b, overflow, shortest, ROOM_MM) > score + 1e-9:
+            continue  # not even with full room
+        c = conflicts(layout, lid, candidate, b, overflow, soft, edges, first=True)
         if not c.acceptable(soft, max_edge_crossings) or (not allow_binder_crossings and c.binder_cross):
             continue
         if (c.hard, c.crossings) > (c0.hard, c0.crossings):
